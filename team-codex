@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+team_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+if [[ "${1:-}" == "--team-status" ]]; then
+    shift
+    exec "$team_root/.venv/bin/python" "$team_root/team.py" status "$@"
+fi
+exec "$team_root/.venv/bin/python" "$team_root/team.py" launch -- "$@"

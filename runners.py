@@ -1,0 +1,306 @@
+import asyncio
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import time
+from contextlib import ExitStack, suppress
+from tempfile import mkdtemp
+
+from board import JOB_TIMEOUT
+from review import PROJECT, SOCKET, deputy_connection, review_namespace
+
+
+COMMON_ENV = ("HOME", "USER", "LOGNAME", "SHELL", "PATH", "TERM", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR")
+NETWORK_ENV = (
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy", "SSL_CERT_FILE",
+    "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+)
+WORKER_ENV = ("CODEX_HOME", *NETWORK_ENV)
+REVIEW_ENV = ("DSH_HOME", "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DSH_TELEMETRY_DISABLED")
+BROKER_ENV = (*WORKER_ENV, *REVIEW_ENV)
+
+
+def selected_environment(environment, keys):
+    return {key: environment[key] for key in (*COMMON_ENV, *keys) if key in environment}
+
+
+def paid_worker_environment(environment):
+    return selected_environment(environment, WORKER_ENV)
+
+
+def review_environment(environment):
+    env = selected_environment(environment, (*NETWORK_ENV, *REVIEW_ENV))
+    home = Path(env.get("HOME") or Path.home()).resolve()
+    env["HOME"] = str(home)
+    env["DSH_HOME"] = str(Path(env.get("DSH_HOME") or home / ".dsh").expanduser().resolve())
+    env["DSH_PERMISSION_MODE"] = "read-only"
+    env["TMPDIR"] = "/tmp"
+    return env
+
+
+def stop_process_group(process):
+    if process.poll() is None:
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGTERM)
+        try:
+            process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+
+
+def checked_command(args, check, timeout):
+    """Interrupt expensive preparation even in the middle of a single large file."""
+    check()
+    end = time.monotonic() + timeout
+    with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          env=paid_worker_environment(os.environ), start_new_session=True) as process:
+        try:
+            while True:
+                check()
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Worker preparation timed out.")
+                try:
+                    output, errors = process.communicate(timeout=min(0.25, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            stop_process_group(process)
+        check()
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, args, output, errors)
+        return (output + errors).decode(errors="replace")
+
+
+def git_command(workspace, *args, check=True):
+    return subprocess.run(["git", "-C", str(workspace), *args], check=check, capture_output=True,
+                          timeout=15, env=paid_worker_environment(os.environ))
+
+
+def remove_worktree(workspace, path):
+    result = git_command(workspace, "worktree", "remove", "--force", "--force", str(path), check=False)
+    if result.returncode:
+        registered = git_command(workspace, "worktree", "list", "--porcelain", "-z").stdout.split(b"\0")
+        if b"worktree " + os.fsencode(path) in registered:
+            raise RuntimeError(f"Unable to remove the cancelled worktree at {path}.")
+    if path.exists():
+        shutil.rmtree(path)
+
+
+def allocate_worktree(workspace, job_dir, job_id, revision, *, check=lambda: None, rollback=None):
+    job_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    worktree = job_dir / "worktree"
+    if os.path.lexists(worktree):
+        raise FileExistsError(worktree)
+    branch = f"codex-team/{job_id}"
+    ref = f"refs/heads/{branch}"
+    check()
+    with ExitStack() as undo:
+        git_command(workspace, "update-ref", ref, revision, "")
+        undo.callback(git_command, workspace, "update-ref", "-d", ref, revision)
+        undo.callback(remove_worktree, workspace, worktree)
+        checked_command(["git", "-C", str(workspace), "worktree", "add", str(worktree), branch], check, 30)
+        owned = undo.pop_all()
+        if rollback is not None:
+            rollback.callback(owned.close)
+    return worktree
+
+
+def copy_exclusions(workspace, state):
+    patterns = [".git", ".env", ".credentials.yaml"]
+    private = [Path(__file__).resolve().parent, state, Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex"),
+               Path(os.environ.get("DSH_HOME") or Path.home() / ".dsh")]
+
+    def anchored(relative):
+        # Escape rsync glob metacharacters in user-selected directory names.
+        return "/" + "".join("\\" + c if c in "\\*?[" else c for c in relative.as_posix())
+
+    for directory in private:
+        if directory is not None:
+            directory = directory.resolve()
+            if directory != workspace and directory.is_relative_to(workspace):
+                patterns.append(anchored(directory.relative_to(workspace)))
+    home = Path.home().resolve()
+    if home.is_relative_to(workspace):
+        home_prefix = "" if home == workspace else anchored(home.relative_to(workspace))
+        patterns.append(home_prefix + "/.*")
+    return ["--exclude=" + pattern for pattern in patterns]
+
+
+def writable_workspace(workspace, job_dir, job_id, *, check=lambda: None, rollback=None, state=None):
+    check()
+    workspace = workspace.resolve()
+    head = git_command(workspace, "rev-parse", "--verify", "HEAD", check=False)
+    if head.returncode == 0:
+        return allocate_worktree(workspace, job_dir, job_id, head.stdout.decode().strip(), check=check, rollback=rollback)
+    check()
+    with ExitStack() as undo:
+        parent = job_dir.resolve()
+        if parent.is_relative_to(workspace):
+            bases = [Path("/var/tmp").resolve(), Path("/tmp").resolve()]
+            base = next((p for p in bases if not p.is_relative_to(workspace) and os.access(p, os.W_OK | os.X_OK)), None)
+            if base is None:
+                raise RuntimeError("No writable location outside this workspace is available for a copy.")
+            parent = Path(mkdtemp(prefix=f"codex-team-{job_id}-", dir=base))
+            undo.callback(shutil.rmtree, parent)
+        else:
+            parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        copied = parent / "workspace"
+        copied.mkdir(mode=0o700)
+        if parent == job_dir.resolve():
+            undo.callback(shutil.rmtree, copied)
+        checked_command(["rsync", "-rlpt", "--safe-links", "--chmod=Du+rwx,Fu+rw",
+                         *copy_exclusions(workspace, state), "--", str(workspace) + "/", str(copied) + "/"],
+                        check, JOB_TIMEOUT["worker"])
+        owned = undo.pop_all()
+        if rollback is not None:
+            rollback.callback(owned.close)
+    return copied
+
+
+def worker(board, job, config, job_dir):
+    env = paid_worker_environment(os.environ)
+
+    def check():
+        if not board.job_is_active(job["id"]):
+            raise RuntimeError("The task expired or its collaboration authorization ended.")
+
+    login = checked_command([config["codex"], "login", "status"], check, 15)
+    if "logged in using chatgpt" not in login.lower():
+        raise RuntimeError("Configure a saved ChatGPT login for the Codex worker.")
+
+    task = (
+        "This is a delegated assignment. Complete it in the supplied workspace, then return the result and evidence. "
+        "The originating Codex conversation handles integration and any authorized publication. "
+        "Handle this assignment yourself.\n\n"
+        f"Overall goal: {job['goal']}\n"
+        f"Assigned by: {'DeepSeek' if job['actor'] == 'deputy' else 'Codex'}\n"
+        f"Task: {job['title']}\n{job['prompt']}"
+    )
+    result_path = job_dir / "result.txt"
+    mode = "workspace-write" if job["writable"] else "read-only"
+    args = [
+        config["codex"], "exec", "--sandbox", mode, "--ignore-user-config",
+        "-c", 'model_provider="openai"', "-c", "agents.enabled=false",
+        "-c", 'forced_login_method="chatgpt"', "-c", "sandbox_workspace_write.writable_roots=[]",
+        "--skip-git-repo-check", "--ephemeral", "--output-last-message", str(result_path), "-",
+    ]
+    with ExitStack() as pending, (job_dir / "codex.log").open("wb") as log:
+        cwd = Path(job["workspace"])
+        check()
+        if job["writable"]:
+            cwd = writable_workspace(cwd, job_dir, job["id"], check=check, rollback=pending, state=board.state)
+        with ExitStack() as running:
+            with board.worker_launch(job["id"], cwd if job["writable"] else None):
+                process = running.enter_context(subprocess.Popen(
+                    args, cwd=cwd, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
+                    env=env, start_new_session=True,
+                ))
+                running.callback(stop_process_group, process)
+            pending.pop_all()  # The committed job now owns the registered workspace.
+            input_data = task.encode()
+            while True:
+                remaining = job["deadline"] - time.time()
+                if remaining <= 0:
+                    raise TimeoutError("Codex worker timed out.")
+                check()
+                try:
+                    process.communicate(input_data, timeout=min(2, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    input_data = None
+            if process.returncode:
+                raise RuntimeError(f"Codex worker exited with code {process.returncode}.")
+    report = result_path.read_text(encoding="utf-8").strip()
+    if not report:
+        raise RuntimeError("Codex worker returned an empty report.")
+    return report
+
+
+async def deputy(board, job, config, job_dir, deputy_mcp_args):
+    import acp
+    from acp.schema import AgentMessageChunk, AllowedOutcome, DeniedOutcome
+    from acp.schema import McpServerStdio, RequestPermissionResponse, TextContentBlock, ToolCallStart
+
+    class DeputyClient(acp.Client):
+        def __init__(self):
+            self.parts = []
+            self.announced_calls = {}
+
+        async def session_update(self, session_id, update, **kwargs):
+            if isinstance(update, AgentMessageChunk) and isinstance(update.content, TextContentBlock):
+                self.parts.append(update.content.text)
+            if isinstance(update, ToolCallStart):
+                self.announced_calls[session_id, update.tool_call_id] = update.name or update.title
+
+        async def request_permission(self, session_id, tool_call, options, **kwargs):
+            tools = {"start_worker", "retry_job", "team_status", "wait_team_result"}
+            allowed_names = {"mcp__team_deputy__" + tool for tool in tools}
+            name = tool_call.name or self.announced_calls.get((session_id, tool_call.tool_call_id))
+            if name in allowed_names:
+                allow = next((option for option in options if option.kind == "allow_once"), None)
+                if allow is not None:
+                    return RequestPermissionResponse(outcome=AllowedOutcome(optionId=allow.option_id))
+            deny = next((option for option in options if option.kind == "reject_once"), None)
+            outcome = AllowedOutcome(optionId=deny.option_id) if deny else DeniedOutcome()
+            return RequestPermissionResponse(outcome=outcome)
+
+    attachment = McpServerStdio(
+        name="team_deputy", command="/usr/bin/nc", args=["-N", "-U", SOCKET], env=[],
+    )
+    prompt = (
+        "The live project is mounted read-only at /workspace. Paths in the brief are relative to "
+        f"the original project {job['workspace']}. Evaluate the user's goal and the evidence independently. Look for unnecessary complexity, "
+        "unsupported assumptions, and missing tests. When a check will resolve a question, dispatch "
+        "a Codex worker directly with start_worker. Give each worker a clearly scoped task and describe "
+        "the evidence to return. Read-only tasks inspect the current checkout. Implementation tasks get "
+        "an isolated workspace based on committed HEAD or a copy of the project files. "
+        "Collect the worker reports that bear on your recommendation. "
+        "Return your findings, supporting evidence, remaining disagreements, and relevant worker IDs "
+        "to the originating Codex conversation for review and integration.\n\n"
+        f"User goal: {job['goal']}\n\nReview brief: {job['prompt']}"
+    )
+    client = DeputyClient()
+    env = review_environment(os.environ)
+    broker_env = paid_worker_environment(os.environ)
+    broker_env["WSL_TEAM_OWNER"] = job["owner"]
+
+    async def review(endpoint):
+        node, entry = config["deepseek"]
+        prefix = review_namespace(Path(job["workspace"]), board.state, (node, entry), endpoint, env)
+        helper = str(Path(__file__).with_name("review-auth.mjs"))
+        command = [node, helper, entry, job["workspace"], *prefix, node, entry, "--profile", "acp"]
+        async with acp.spawn_agent_process(client, *command, cwd="/", env=env) as (agent, _):
+            await agent.initialize(protocol_version=1)
+            session = await agent.new_session(cwd=PROJECT, mcp_servers=[attachment])
+            response = await agent.prompt(session_id=session.session_id, prompt=[TextContentBlock(text=prompt)])
+            if response.stop_reason != "end_turn":
+                raise RuntimeError(f"DeepSeek stopped with {response.stop_reason}.")
+
+    async with asyncio.timeout(max(1, job["deadline"] - time.time())):
+        async with deputy_connection(deputy_mcp_args, broker_env, job_dir) as endpoint:
+            if not board.job_is_active(job["id"]):
+                raise RuntimeError("Collaboration authorization ended.")
+            task = asyncio.create_task(review(endpoint))
+            try:
+                while not task.done():
+                    await asyncio.wait({task}, timeout=2)
+                    if not board.job_is_active(job["id"]):
+                        raise RuntimeError("Collaboration authorization ended.")
+                await task
+            finally:
+                if not task.done():
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+    report = "".join(client.parts).strip()
+    if not report:
+        raise RuntimeError("DeepSeek returned an empty report.")
+    (job_dir / "result.txt").write_text(report, encoding="utf-8")
+    return report

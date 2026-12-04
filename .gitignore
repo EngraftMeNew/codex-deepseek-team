@@ -1,0 +1,23 @@
+# Local dependencies and generated settings
+.venv/
+.runtime/
+node_modules/
+runtime.json
+__pycache__/
+*.py[cod]
+.DS_Store
+
+# Credentials, machine-specific configuration, runs and workspace copies
+.env
+.env.*
+.credentials.yaml
+.dsh/
+.codex/
+.ssh/
+.state/
+*.sqlite*
+*.db
+*.log
+*.pem
+*.key
+*.bak

@@ -1,0 +1,140 @@
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from runners import review_environment
+from review import review_namespace
+
+
+class ReviewTests(unittest.TestCase):
+    def test_missing_isolation_stops_review_before_launch(self):
+        with patch("review.shutil.which", return_value=None), self.assertRaisesRegex(RuntimeError, "bubblewrap"):
+            review_namespace(Path("/project"), Path("/state"), [], None, {})
+
+    def test_acp_receives_only_its_own_credentials_and_connection_settings(self):
+        env = review_environment({
+            "HOME": "/home/test", "DSH_HOME": "/test/dsh", "CODEX_HOME": "/test/codex",
+            "DEEPSEEK_API_KEY": "fixture", "OPENAI_API_KEY": "fixture", "UNRELATED_SECRET": "fixture",
+            "DSH_PERMISSION_MODE": "workspace-write", "HTTPS_PROXY": "http://localhost:9",
+            "SSL_CERT_FILE": "/test/ca.pem",
+        })
+        self.assertEqual(env["DSH_PERMISSION_MODE"], "read-only")
+        self.assertEqual(env["DSH_HOME"], "/test/dsh")
+        self.assertEqual(env["DEEPSEEK_API_KEY"], "fixture")
+        self.assertEqual(env["HTTPS_PROXY"], "http://localhost:9")
+        self.assertEqual(env["SSL_CERT_FILE"], "/test/ca.pem")
+        self.assertTrue({"CODEX_HOME", "OPENAI_API_KEY", "UNRELATED_SECRET"}.isdisjoint(env))
+
+    @unittest.skipUnless(shutil.which("bwrap"), "requires the installed Linux Node runtime")
+    def test_trusted_launcher_selects_one_key_and_preserves_dsh_precedence(self):
+        runtime = Path(os.environ.get("TEAM_TEST_RUNTIME", Path(__file__).resolve().parents[1] / "runtime.json"))
+        node, entry = json.loads(runtime.read_text())["deepseek"]
+        helper = Path(__file__).resolve().parents[1] / "review-auth.mjs"
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            dsh, project = root / "dsh", root / "project"
+            dsh.mkdir()
+            project.mkdir()
+            home_env, project_env, store = dsh / ".env", project / ".env", dsh / ".credentials.yaml"
+            home_env.write_text("DEEPSEEK_API_KEY='home#key'\nOTHER_SERVICE=private\nDEEPSEEK_BASE_URL=http://home.invalid\n")
+            project_env.write_text("DEEPSEEK_API_KEY=project\nOTHER_SERVICE=private\nDEEPSEEK_BASE_URL=http://project.invalid\n")
+            env = review_environment({"HOME": str(root), "DSH_HOME": str(dsh), "DEEPSEEK_API_KEY": "export"})
+
+            def invoke():
+                code = ("console.log(JSON.stringify([process.env.DEEPSEEK_API_KEY, process.env.DEEPSEEK_BASE_URL, "
+                        "Object.hasOwn(process.env,'OTHER_SERVICE')]))")
+                return subprocess.run([node, str(helper), entry, str(project), node, "-e", code], env=env,
+                                      capture_output=True, text=True, timeout=10)
+
+            def check(expected):
+                run = invoke()
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(json.loads(run.stdout), [expected, "http://home.invalid", False])
+
+            store.write_text("DEEPSEEK_API_KEY: saved\nOTHER_SERVICE: unrelated\n")
+            store.chmod(0o600)
+            check("saved")
+            self.assertTrue(store.read_text().startswith("DEEPSEEK_API_KEY:"), "legacy store must remain intact")
+            store.unlink()
+            check("export")
+            del env["DEEPSEEK_API_KEY"]
+            check("project")
+            project_env.unlink()
+            check("home#key")
+            for mode, data in ((0o600, "version: 'sensitive-error-canary'\n"), (0o644, "DEEPSEEK_API_KEY: saved\n")):
+                store.write_text(data)
+                store.chmod(mode)
+                result = invoke()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertNotIn("sensitive-error-canary", result.stderr)
+                self.assertNotIn("home#key", result.stderr)
+
+    @unittest.skipUnless(shutil.which("bwrap"), "requires the WSL/Linux review sandbox")
+    def test_private_inputs_stay_hidden_when_home_or_their_link_targets_are_in_another_mount(self):
+        runtime = Path(os.environ.get("TEAM_TEST_RUNTIME", Path(__file__).resolve().parents[1] / "runtime.json"))
+        command = json.loads(runtime.read_text())["deepseek"]
+        with TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX) as sock:
+            root = Path(directory).resolve()
+            home, shared = root / "home", root / "ca"
+            dsh = home / ".dsh"
+            dsh.mkdir(parents=True)
+            shared.mkdir()
+            (dsh / ".credentials.yaml").write_text("fixture-private")
+            (shared / "values").write_text("fixture-private")
+            (dsh / ".env").symlink_to(shared / "values")
+            (home / ".env").symlink_to(dsh / ".env")
+            endpoint = root / "broker.sock"
+            sock.bind(str(endpoint))
+            env = review_environment({"HOME": str(home), "SSL_CERT_DIR": str(shared), "PATH": "/usr/bin:/bin"})
+            prefix = review_namespace(home, root / "state", command, endpoint, env)
+            paths = [str(dsh / ".credentials.yaml"), str(dsh / ".env"), "/workspace/.dsh/.credentials.yaml",
+                     "/workspace/.env", str(shared / "values")]
+            code = ("const f=require('node:fs'); for (const p of process.argv.slice(1)) { "
+                    "try { if (f.readFileSync(p,'utf8').length) process.exit(2); } "
+                    "catch(e) { if (!['ENOENT','EACCES','EPERM'].includes(e.code)) throw e; } }")
+            subprocess.run([*prefix, command[0], "-e", code, *paths], env=env, check=True, timeout=10)
+
+    @unittest.skipUnless(shutil.which("bwrap"), "requires the WSL/Linux review sandbox")
+    def test_review_process_and_shell_cannot_create_edit_or_remove_project_files(self):
+        runtime = Path(os.environ.get("TEAM_TEST_RUNTIME", Path(__file__).resolve().parents[1] / "runtime.json"))
+        command = json.loads(runtime.read_text())["deepseek"]
+        with TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX) as sock:
+            root = Path(directory).resolve()
+            project = root / "project with spaces"
+            project.mkdir()
+            file = project / "source"
+            file.write_text("original")
+            (project / "link").symlink_to("source")
+            state = project / ".state"
+            state.mkdir()
+            (state / "private").write_text("private")
+            endpoint = root / "broker.sock"
+            sock.bind(str(endpoint))
+            env = review_environment({"HOME": str(root), "DSH_HOME": str(root / "profile"), "PATH": "/usr/bin:/bin"})
+            prefix = review_namespace(project, state, command, endpoint, env)
+            (project / ".env").write_text("created after review preparation")
+            code = """
+                const fs = require('node:fs');
+                const cp = require('node:child_process');
+                if (fs.readFileSync('source', 'utf8') !== 'original') process.exit(1);
+                for (const op of [() => fs.writeFileSync('new', 'x'), () => fs.writeFileSync('source', 'x'),
+                                  () => fs.unlinkSync('source'), () => fs.writeFileSync('link', 'x')]) {
+                    try { op(); process.exit(2); } catch (e) {
+                        if (!['EROFS', 'EACCES', 'EPERM'].includes(e.code)) throw e;
+                    }
+                }
+                if (cp.spawnSync('/bin/sh', ['-c', 'echo x > shell-file']).status === 0) process.exit(3);
+                if (fs.existsSync('.state/private')) process.exit(4);
+                if (fs.existsSync('.env')) process.exit(5);
+                fs.writeFileSync('/tmp/private-scratch', 'ok');
+            """
+            subprocess.run([*prefix, command[0], "-e", code], env=env, check=True, timeout=12)
+            self.assertEqual(file.read_text(), "original")
+            self.assertEqual(sorted(p.name for p in project.iterdir()), [".env", ".state", "link", "source"])

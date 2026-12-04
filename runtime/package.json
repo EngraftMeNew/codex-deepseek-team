@@ -1,0 +1,7 @@
+{
+  "name": "codex-deepseek-team-runtime",
+  "private": true,
+  "dependencies": {
+    "@deepseek-ai/dsh": "0.2.2-rc.5"
+  }
+}
