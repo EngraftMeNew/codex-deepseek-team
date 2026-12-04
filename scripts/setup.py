@@ -16,6 +16,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from review import MountSources
 from runners import BROKER_ENV
 
 SERVER = "wsl_team"
@@ -59,15 +60,15 @@ def preflight():
     bwrap = shutil.which("bwrap", path=os.defpath)
     if not bwrap:
         raise ValueError("请安装 bubblewrap。")
-    root_fd = os.open("/", os.O_PATH | os.O_DIRECTORY)
-    try:
-        probe = capture([bwrap, "--unshare-all", "--share-net", "--die-with-parent", "--cap-drop", "ALL",
-                         "--ro-bind-fd", str(root_fd), "/", "--proc", "/proc", "--dev", "/dev", "--", "/bin/true"],
-                        pass_fds=(root_fd,))
-    finally:
-        os.close(root_fd)
+    with TemporaryDirectory() as scratch, MountSources() as sources:
+        root_fd = sources.pin("/", os.O_DIRECTORY)
+        scratch_fd = sources.pin(scratch, os.O_DIRECTORY)
+        probe = capture([bwrap, "--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
+                         "--ro-bind-fd", str(root_fd), "/", "--bind-fd", str(scratch_fd), scratch,
+                         "--proc", "/proc", "--dev", "/dev", "--", "/bin/true"],
+                        pass_fds=(root_fd, scratch_fd))
     if probe.returncode:
-        raise ValueError("当前用户无法使用 bubblewrap 的 --ro-bind-fd，请检查软件版本和用户命名空间支持。")
+        raise ValueError("请检查 bubblewrap 的 --ro-bind-fd、--bind-fd 以及用户和网络命名空间支持。")
     flags = capture([paths["codex"], "exec", "--help"])
     if flags.returncode or any(f not in flags.stdout for f in ("--ignore-user-config", "--ephemeral", "--output-last-message")):
         raise ValueError("Codex CLI 缺少需要的 exec 选项，请使用 README 中的已验证版本。")

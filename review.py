@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import socket
 import stat
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
@@ -41,6 +42,61 @@ def review_namespace(workspace, state, deepseek, endpoint, env, codex_home=None)
     with MountSources() as sources:
         command = build_namespace(workspace, state, deepseek, endpoint, env, codex_home, sources)
         yield command, tuple(sources.bind_fds)
+
+
+class ProjectChanged(RuntimeError):
+    """A project entry moved before its read-only view was ready."""
+
+
+def project_link(text, workspace):
+    target = Path(text)
+    if not target.is_relative_to(workspace) or not Path(os.path.normpath(text)).is_relative_to(workspace):
+        return text
+    try:
+        if not target.resolve().is_relative_to(workspace):
+            return text
+    except (OSError, RuntimeError):  # A missing route or symlink cycle cannot be certified.
+        return text
+    # Keep intermediate symlinks and exclusions in the guest path traversal.
+    return str(Path(PROJECT) / target.relative_to(workspace))
+
+
+def absolute_link_parents(root_fd, workspace, hidden):
+    # Used only if the original project path overlaps another guest mount.
+    # Locate the directories that need reconstructed links; keep all other
+    # directories as live read-only binds. Never follow project symlinks.
+    parents = set()
+
+    def visit(parent_fd, name, directory, ancestors):
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        except PermissionError:
+            return
+        except (FileNotFoundError, NotADirectoryError) as error:
+            raise ProjectChanged("A project directory changed during preparation.") from error
+        try:
+            info = os.fstat(fd)
+            identity = (info.st_dev, info.st_ino)
+            if identity in ancestors:
+                return
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    child = directory / entry.name
+                    if child in hidden:
+                        continue
+                    if entry.is_symlink():
+                        link = os.readlink(entry.name, dir_fd=fd)
+                        if project_link(link, workspace) != link:
+                            parents.add(directory)
+                    elif entry.is_dir(follow_symlinks=False):
+                        visit(fd, entry.name, child, ancestors | {identity})
+                        if child in parents:
+                            parents.add(directory)
+        finally:
+            os.close(fd)
+
+    visit(root_fd, ".", workspace, set())
+    return parents
 
 
 def build_namespace(workspace, state, deepseek, endpoint, env, codex_home, sources):
@@ -115,6 +171,17 @@ def build_namespace(workspace, state, deepseek, endpoint, env, codex_home, sourc
         credential_fds.append(fd)
         hidden.add(pinned_path(fd))
 
+    project_fd = sources.pin(workspace, os.O_DIRECTORY | os.O_NOFOLLOW)
+    if pinned_path(project_fd) != workspace:
+        raise ProjectChanged("The project directory moved during review preparation.")
+    guest_paths = [Path(PROJECT), dsh, *(target for _, target in bindings)]
+    alias = workspace != Path("/tmp") and all(
+        not (workspace.is_relative_to(path) or path.is_relative_to(workspace)) for path in guest_paths
+    )
+    split = set()
+    if not alias and workspace != Path(PROJECT):
+        split = absolute_link_parents(project_fd, workspace, hidden)
+
     def project_entries(directory, parent_fd):
         # Resolve each name against its already-open directory. For a symlink,
         # read the link itself; never substitute its host target for a project entry.
@@ -122,23 +189,23 @@ def build_namespace(workspace, state, deepseek, endpoint, env, codex_home, sourc
             child = directory / name
             if child in hidden:
                 continue
-            fd = sources.pin(name, os.O_NOFOLLOW, parent=parent_fd)
+            try:
+                fd = sources.pin(name, os.O_NOFOLLOW, parent=parent_fd)
+            except FileNotFoundError as error:
+                raise ProjectChanged("A project entry changed during preparation.") from error
             if pinned_path(fd) != child:
-                raise ValueError("A project entry moved during review preparation.")
+                raise ProjectChanged("A project entry moved during review preparation.")
             mode = os.fstat(fd).st_mode
             dest = Path(PROJECT) / child.relative_to(workspace)
             if stat.S_ISLNK(mode):
-                args.extend(["--symlink", os.readlink("", dir_fd=fd), str(dest)])
-            elif stat.S_ISDIR(mode) and any(p.is_relative_to(child) for p in hidden):
+                args.extend(["--symlink", project_link(os.readlink("", dir_fd=fd), workspace), str(dest)])
+            elif stat.S_ISDIR(mode) and (child in split or any(p.is_relative_to(child) for p in hidden)):
                 args.extend(["--dir", str(dest)])
                 project_entries(child, fd)
             elif stat.S_ISDIR(mode) or stat.S_ISREG(mode):
                 read_only(child, dest, fd=fd)
 
     args.extend(["--tmpfs", PROJECT])
-    project_fd = sources.pin(workspace, os.O_DIRECTORY | os.O_NOFOLLOW)
-    if pinned_path(project_fd) != workspace:
-        raise ValueError("The project directory moved during review preparation.")
     project_entries(workspace, project_fd)
     args.extend(["--remount-ro", PROJECT])
 
@@ -168,6 +235,10 @@ def build_namespace(workspace, state, deepseek, endpoint, env, codex_home, sourc
                     covers.add(visible)
     for visible in sorted(covers):
         sources.bind(args, sources.pin("/dev/null"), visible)
+    if alias:
+        # Nested links in unchanged directory binds can use their absolute
+        # spelling without granting a second mount of the host project.
+        args.extend(["--symlink", PROJECT, str(workspace)])
     sources.bind(args, sources.pin(endpoint), SOCKET)
     args.extend(["--chdir", PROJECT, "--remount-ro", "/", "--"])
     return args
@@ -214,19 +285,43 @@ async def deputy_connection(mcp_args, env, job_dir):
                 with suppress(asyncio.CancelledError):
                     await task
 
+
+def run_review(workspace, state, deepseek, endpoint, env, codex_home, payload, *, stdout=None):
+    # Only this trusted shell writes the ready marker; the model's stderr is
+    # never captured. Its ACP stdin/stdout are inherited without buffering.
+    ready = b"wsl-team-review-ready"
+    start = 'echo wsl-team-review-ready >&2; exec "$@" 2>/dev/null'
+    for attempt in range(2):
+        try:
+            with review_namespace(workspace, state, deepseek, endpoint, env, codex_home) as (args, fds):
+                def lost_source():
+                    return any(os.fstat(fd).st_nlink == 0 for fd in fds)
+
+                if lost_source():
+                    raise ProjectChanged("A mount source was replaced during validation.")
+                result = subprocess.run([*args, "/bin/sh", "-c", start, "review", *payload], env=env,
+                                        pass_fds=fds, stdout=stdout, stderr=subprocess.PIPE)
+                if ready in result.stderr.splitlines():
+                    return result.returncode if result.returncode >= 0 else 128 - result.returncode
+                if lost_source():
+                    raise ProjectChanged("A mount source was replaced before the review started.")
+                raise RuntimeError("The read-only namespace could not start.")
+        except ProjectChanged:
+            if attempt:
+                raise
+
+
 def launch():
     workspace, state, endpoint, node, entry, codex_home = sys.argv[1:]
     diagnostic_log = os.environ.pop("WSL_TEAM_SETUP_LOG", None)
     try:
-        with review_namespace(Path(workspace), Path(state), (node, entry), Path(endpoint),
-                              os.environ, codex_home) as (args, fds):
-            # Only the bind sources cross exec. Credential handles remain CLOEXEC.
-            for fd in fds:
-                os.set_inheritable(fd, True)
-            os.execv(args[0], [*args, node, entry, "--profile", "acp"])
+        sys.exit(run_review(Path(workspace), Path(state), (node, entry), Path(endpoint),
+                            os.environ, codex_home, [node, entry, "--profile", "acp"]))
     except (OSError, RuntimeError, ValueError) as error:
         # No raw host paths, service responses or exception arguments in the log.
         reason = f"system error {error.errno}" if isinstance(error, OSError) else "mount validation failed"
+        if isinstance(error, ProjectChanged):
+            reason = "project files kept changing during both setup attempts"
         message = f"Could not prepare the read-only DeepSeek workspace ({reason})."
         if diagnostic_log:
             with open(diagnostic_log, "a", encoding="utf-8") as log:

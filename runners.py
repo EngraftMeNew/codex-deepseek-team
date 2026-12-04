@@ -3,14 +3,15 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
 from contextlib import ExitStack, suppress
-from tempfile import mkdtemp
+from tempfile import TemporaryFile, mkdtemp
 
 from board import JOB_TIMEOUT
-from review import PROJECT, SOCKET, deputy_connection
+from review import MountSources, PROJECT, SOCKET, deputy_connection
 
 
 COMMON_ENV = ("HOME", "USER", "LOGNAME", "SHELL", "PATH", "TERM", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR")
@@ -62,12 +63,13 @@ def stop_process_group(process):
     process.wait()
 
 
-def checked_command(args, check, timeout):
+def checked_command(args, check, timeout, *, env=None, pass_fds=()):
     """Interrupt expensive preparation even in the middle of a single large file."""
     check()
     end = time.monotonic() + timeout
     with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          env=paid_worker_environment(os.environ), start_new_session=True) as process:
+                          env=paid_worker_environment(os.environ) if env is None else env,
+                          pass_fds=pass_fds, start_new_session=True) as process:
         try:
             while True:
                 check()
@@ -87,9 +89,94 @@ def checked_command(args, check, timeout):
         return (output + errors).decode(errors="replace")
 
 
+def preparation_git(workspace, *args):
+    return ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+            "-c", "core.splitIndex=false", "-c", "submodule.recurse=false", "-C", str(workspace), *args]
+
+
+def preparation_env():
+    return {**selected_environment(os.environ, ()), "PATH": os.defpath,
+            "GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1",
+            "GIT_TERMINAL_PROMPT": "0"}
+
+
 def git_command(workspace, *args, check=True):
-    return subprocess.run(["git", "-C", str(workspace), *args], check=check, capture_output=True,
-                          timeout=15, env=paid_worker_environment(os.environ))
+    return subprocess.run(preparation_git(workspace, *args), check=check, capture_output=True,
+                          timeout=15, env=preparation_env())
+
+
+def checkout_environment(worktree):
+    # Forward only conversion rules. Repository URLs, credentials and the user's
+    # home configuration are not inputs to the checkout subprocess.
+    pattern = (r"^(filter\..*\.(smudge|process|required)|"
+               r"core\.(autocrlf|eol|safecrlf|checkroundtripencoding|symlinks|filemode))$")
+    settings = git_command(worktree, "config", "--null", "--get-regexp", pattern, check=False)
+    if settings.returncode not in (0, 1):
+        settings.check_returncode()
+    env = {"HOME": "/tmp", "PATH": "/usr/bin:/bin", "GIT_DIR": "/git", "GIT_WORK_TREE": "/checkout",
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_ALLOW_PROTOCOL": "",
+           "GIT_TERMINAL_PROMPT": "0", "LANG": "C"}
+    records = settings.stdout.rstrip(b"\0").split(b"\0") if settings.stdout else []
+    env["GIT_CONFIG_COUNT"] = str(len(records))
+    for index, record in enumerate(records):
+        key, separator, value = record.partition(b"\n")
+        env[f"GIT_CONFIG_KEY_{index}"] = os.fsdecode(key)
+        env[f"GIT_CONFIG_VALUE_{index}"] = os.fsdecode(value) if separator else "true"
+    return env
+
+
+def checkout_files(worktree, revision, check):
+    # The host has already populated the private index without touching files.
+    # Filters see Git objects and this index read-only; only the new worktree
+    # is writable on the host. Git never runs a checkout against the live tree.
+    common = git_command(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout
+    admin = git_command(worktree, "rev-parse", "--absolute-git-dir").stdout
+    common = Path(os.fsdecode(common.removesuffix(b"\n")))
+    admin = Path(os.fsdecode(admin.removesuffix(b"\n")))
+    bwrap = shutil.which("bwrap", path=os.defpath)
+    if not bwrap:
+        raise RuntimeError("Preparing a Git checkout requires bubblewrap.")
+    args = [bwrap, "--unshare-all", "--new-session", "--die-with-parent", "--cap-drop", "ALL"]
+    for path in ("/usr", "/bin", "/lib", "/lib64", "/etc/alternatives", "/etc/ld.so.cache"):
+        if os.path.exists(path):
+            args.extend(["--ro-bind", path, path])
+    args.extend(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--dir", "/git/refs"])
+    with MountSources() as sources, TemporaryFile() as head, TemporaryFile() as config:
+        head.write(revision.encode("ascii") + b"\n")
+        head.seek(0)
+        if len(revision) == 64:
+            config.write(b"[core]\nrepositoryformatversion = 1\n[extensions]\nobjectFormat = sha256\n")
+            config.seek(0)
+        args.extend(["--file", str(head.fileno()), "/git/HEAD", "--file", str(config.fileno()), "/git/config"])
+        directory = os.O_DIRECTORY | os.O_NOFOLLOW
+        common_fd = sources.pin(common, directory)
+        admin_path = admin.relative_to(common)
+        if len(admin_path.parts) != 2 or admin_path.parts[0] != "worktrees":
+            raise ValueError("Expected a linked Git worktree for checkout.")
+        registrations = sources.pin("worktrees", directory, parent=common_fd)
+        admin_fd = sources.pin(admin_path.name, directory, parent=registrations)
+        sources.bind(args, sources.pin("objects", directory, parent=common_fd), "/git/objects")
+        index_fd = sources.pin("index", os.O_NOFOLLOW, parent=admin_fd)
+        if not stat.S_ISREG(os.fstat(index_fd).st_mode):
+            raise ValueError("Expected a regular worktree index.")
+        sources.bind(args, index_fd, "/git/index")
+        try:
+            info = sources.pin("info", directory, parent=common_fd)
+            attrs = sources.pin("attributes", os.O_NOFOLLOW, parent=info)
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(os.fstat(attrs).st_mode):
+                raise ValueError("Expected a regular Git attributes file.")
+            sources.bind(args, attrs, "/git/info/attributes")
+        destination = sources.pin(worktree, os.O_DIRECTORY | os.O_NOFOLLOW)
+        args.extend(["--bind-fd", str(destination), "/checkout", "--remount-ro", "/", "--chdir", "/checkout",
+                     "--", *preparation_git("/checkout", "checkout-index", "--all")])
+        try:
+            checked_command(args, check, 30, env=checkout_environment(worktree),
+                            pass_fds=(*sources.bind_fds, destination, head.fileno(), config.fileno()))
+        except subprocess.CalledProcessError:
+            raise RuntimeError("Isolated Git checkout failed. Check local Git objects and required offline filters.") from None
 
 
 def remove_worktree(workspace, path):
@@ -114,7 +201,11 @@ def allocate_worktree(workspace, job_dir, job_id, revision, *, check=lambda: Non
         git_command(workspace, "update-ref", ref, revision, "")
         undo.callback(git_command, workspace, "update-ref", "-d", ref, revision)
         undo.callback(remove_worktree, workspace, worktree)
-        checked_command(["git", "-C", str(workspace), "worktree", "add", str(worktree), branch], check, 30)
+        checked_command(preparation_git(workspace, "worktree", "add", "--no-checkout", str(worktree), branch),
+                        check, 30, env=preparation_env())
+        checked_command(preparation_git(worktree, "read-tree", "--reset", "-i", revision),
+                        check, 30, env=preparation_env())
+        checkout_files(worktree, revision, check)
         owned = undo.pop_all()
         if rollback is not None:
             rollback.callback(owned.close)

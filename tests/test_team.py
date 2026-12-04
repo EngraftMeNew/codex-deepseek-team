@@ -3,6 +3,7 @@ from pathlib import Path
 import os
 import subprocess
 import sqlite3
+import shlex
 from tempfile import TemporaryDirectory
 import time
 import unittest
@@ -248,6 +249,67 @@ class TeamTests(unittest.TestCase):
         (worktree / "source.txt").write_text("worker edit", encoding="utf-8")
         self.assertEqual((self.workspace / "source.txt").read_text(), "local edit")
         self.assertEqual(git("rev-parse", "HEAD"), head)
+
+    def test_checkout_preparation_disables_hooks_and_runs_conversion_in_the_private_worktree(self):
+        def git(*args):
+            return subprocess.check_output(["git", "-c", "core.hooksPath=/dev/null", "-C", str(self.workspace), *args], text=True).strip()
+
+        git("init", "-q")
+        (self.workspace / ".gitattributes").write_text("notes filter=fixture\n")
+        (self.workspace / "notes").write_text("ordinary content\n")
+        git("add", ".gitattributes", "notes")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@test.invalid", "commit", "-qm", "initial")
+        # A normal read-only conversion reports its working directory. The
+        # fixture has no hooks or host-side effects.
+        probe = ("import os; print(os.getcwd()); print(os.readlink('/proc/self/ns/net')); "
+                 "print(bool(os.statvfs('/git/objects').f_flag & os.ST_RDONLY)); "
+                 f"print(os.path.exists({str(self.workspace / 'notes')!r}))")
+        git("config", "filter.fixture.smudge", shlex.join(["/usr/bin/python3", "-c", probe]))
+        git("config", "core.hooksPath", str(self.root / "unused-hooks"))
+        git("config", "filter.fixture.required", "true")
+        commands = []
+        original = runners.subprocess.Popen
+
+        def observe(args, *positional, **options):
+            if Path(args[0]).name == "git":
+                commands.append(list(args))
+                self.assertIn("core.hooksPath=/dev/null", args)
+                if "worktree" in args and "add" in args:
+                    self.assertIn("--no-checkout", args)
+            return original(args, *positional, **options)
+
+        revision = git("rev-parse", "HEAD")
+        with patch("runners.subprocess.Popen", side_effect=observe):
+            checkout = allocate_worktree(self.workspace, self.root / "jobs/convert", "convert", revision)
+        self.assertTrue(commands)
+        cwd, network, objects_readonly, original_visible = (checkout / "notes").read_text().splitlines()
+        self.assertEqual(cwd, "/checkout")
+        self.assertNotEqual(network, os.readlink("/proc/self/ns/net"))
+        self.assertEqual((objects_readonly, original_visible), ("True", "False"))
+        self.assertEqual((self.workspace / "notes").read_text(), "ordinary content\n")
+        self.assertEqual(git("-C", str(checkout), "rev-parse", "HEAD"), revision)
+
+    def test_required_checkout_filter_failure_removes_the_new_branch_and_worktree(self):
+        def git(*args):
+            return subprocess.check_output(["git", "-c", "core.hooksPath=/dev/null", "-C", str(self.workspace), *args], text=True)
+
+        git("init", "-q", "--object-format=sha256")
+        (self.workspace / ".gitattributes").write_text("notes filter=fixture\n")
+        (self.workspace / "notes").write_text("source\n")
+        git("add", ".gitattributes", "notes")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@test.invalid", "commit", "-qm", "base")
+        git("config", "filter.fixture.required", "true")
+        git("config", "filter.fixture.smudge", "/bin/false")
+        job_dir = self.root / "jobs/recover"
+        revision = git("rev-parse", "HEAD").strip()
+        with self.assertRaisesRegex(RuntimeError, "Isolated Git checkout failed"):
+            allocate_worktree(self.workspace, job_dir, "recover", revision)
+        self.assertFalse((job_dir / "worktree").exists())
+        self.assertNotIn(str(job_dir), git("worktree", "list", "--porcelain"))
+        self.assertEqual(git("branch", "--list", "codex-team/recover"), "")
+        git("config", "filter.fixture.smudge", "/bin/cat")
+        checkout = allocate_worktree(self.workspace, job_dir, "recover", revision)
+        self.assertEqual((checkout / "notes").read_text(), "source\n")
 
     def test_non_git_project_gets_a_separate_writable_copy(self):
         source = self.workspace / "main.c"

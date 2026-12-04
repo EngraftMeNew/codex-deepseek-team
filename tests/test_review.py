@@ -97,6 +97,110 @@ class ReviewTests(unittest.TestCase):
                                                    pass_fds=fds, env=env, text=True, timeout=10)
             self.assertEqual(observed, "first revision")
 
+    @unittest.skipUnless(shutil.which("bwrap"), "requires Linux review mounts")
+    def test_review_starts_when_an_editor_replaces_the_only_name_of_a_pinned_file(self):
+        import review
+        runtime = Path(os.environ.get("TEAM_TEST_RUNTIME", Path(__file__).resolve().parents[1] / "runtime.json"))
+        command = json.loads(runtime.read_text())["deepseek"]
+        with TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX) as sock:
+            root = Path(directory).resolve()
+            project = root / "project"
+            project.mkdir()
+            note = project / "notes"
+            note.write_text("original")
+            endpoint = root / "broker.sock"
+            sock.bind(str(endpoint))
+            env = review_environment({"HOME": str(root), "PATH": "/usr/bin:/bin"})
+            run = subprocess.run
+            attempts = []
+            def save_at_process_start(*args, **kwargs):
+                if not attempts:
+                    updated = root / "new-note"
+                    updated.write_text("edited")
+                    os.replace(updated, note)
+                child = run(*args, **kwargs)
+                attempts.append(child.returncode)
+                return child
+            with patch("review.subprocess.run", save_at_process_start):
+                result = root / "result"
+                with result.open("wb") as output:
+                    status = review.run_review(project, root / "state", command, endpoint, env, None,
+                                               ["/bin/cat", "/workspace/notes"], stdout=output)
+            self.assertEqual(status, 0)
+            # A kernel/bwrap able to mount the now-unlinked original may
+            # succeed immediately. Otherwise all mounts must be rebuilt.
+            expected = ("original", 1) if attempts[0] == 0 else ("edited", 2)
+            self.assertEqual((result.read_text(), len(attempts)), expected)
+
+    @unittest.skipUnless(shutil.which("bwrap"), "requires Linux review mounts")
+    def test_setup_retry_is_bounded_and_never_repeats_a_started_payload(self):
+        import review
+        runtime = Path(os.environ.get("TEAM_TEST_RUNTIME", Path(__file__).resolve().parents[1] / "runtime.json"))
+        command = json.loads(runtime.read_text())["deepseek"]
+        with TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX) as sock:
+            root = Path(directory).resolve()
+            project = root / "project"
+            project.mkdir()
+            note = project / "notes"
+            note.touch()
+            endpoint = root / "broker.sock"
+            sock.bind(str(endpoint))
+            env = review_environment({"HOME": str(root), "PATH": "/usr/bin:/bin"})
+            build = review.build_namespace
+            def keep_saving(*args):
+                plan = build(*args)
+                replacement = root / "replacement"
+                replacement.touch()
+                os.replace(replacement, note)
+                return plan
+            with patch("review.build_namespace", side_effect=keep_saving) as prepare:
+                with self.assertRaises(review.ProjectChanged):
+                    review.run_review(project, root / "state", command, endpoint, env, None, ["/bin/true"])
+                self.assertEqual(prepare.call_count, 2)
+            run = subprocess.run
+            def save_after_exit(*args, **kwargs):
+                result = run(*args, **kwargs)
+                replacement = root / "replacement"
+                replacement.touch()
+                os.replace(replacement, note)
+                return result
+            with patch("review.build_namespace", wraps=build) as prepare, patch("review.subprocess.run", save_after_exit):
+                status = review.run_review(project, root / "state", command, endpoint, env, None, ["/bin/false"])
+                self.assertEqual(status, 1)
+                self.assertEqual(prepare.call_count, 1)
+
+    @unittest.skipUnless(shutil.which("bwrap"), "requires Linux review mounts")
+    def test_internal_absolute_links_reach_the_filtered_project_at_both_depths(self):
+        runtime = Path(os.environ.get("TEAM_TEST_RUNTIME", Path(__file__).resolve().parents[1] / "runtime.json"))
+        command = json.loads(runtime.read_text())["deepseek"]
+        with TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX) as sock:
+            root = Path(directory).resolve()
+            project = root / "project"
+            nested = project / "src"
+            nested.mkdir(parents=True)
+            doc = project / "notes"
+            doc.write_text("text")
+            (project / "alias").symlink_to(doc)
+            (nested / "alias").symlink_to(doc)
+            endpoint = root / "broker.sock"
+            sock.bind(str(endpoint))
+            (project / ".env").write_text("ordinary fixture setting")
+            (nested / "settings").symlink_to(project / ".env")
+            external = root / "unrelated-note"
+            external.write_text("outside the project")
+            (nested / "outside").symlink_to(external)
+            # A profile inside the project makes the original-path alias
+            # unavailable and exercises the filtered reconstruction instead.
+            for profile in (root / "profile", project / "profile"):
+                with self.subTest(profile=profile):
+                    env = review_environment({"HOME": str(root), "DSH_HOME": str(profile), "PATH": "/usr/bin:/bin"})
+                    with review_namespace(project, root / "state", command, endpoint, env) as (args, fds):
+                        cmd = ('test ! -e /workspace/src/settings && test ! -e /workspace/src/outside && '
+                               'cat /workspace/alias /workspace/src/alias')
+                        observed = subprocess.check_output([*args, "/bin/sh", "-c", cmd], pass_fds=fds,
+                                                           env=env, text=True, timeout=10)
+                    self.assertEqual(observed, "texttext")
+
     @unittest.skipUnless(shutil.which("bwrap"), "requires the WSL/Linux review sandbox")
     def test_private_inputs_stay_hidden_when_home_or_their_link_targets_are_in_another_mount(self):
         runtime = Path(os.environ.get("TEAM_TEST_RUNTIME", Path(__file__).resolve().parents[1] / "runtime.json"))
