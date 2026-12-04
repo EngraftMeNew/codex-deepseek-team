@@ -15,7 +15,8 @@ from review import review_namespace
 class ReviewTests(unittest.TestCase):
     def test_missing_isolation_stops_review_before_launch(self):
         with patch("review.shutil.which", return_value=None), self.assertRaisesRegex(RuntimeError, "bubblewrap"):
-            review_namespace(Path("/project"), Path("/state"), [], None, {})
+            with review_namespace(Path("/project"), Path("/state"), [], None, {}):
+                self.fail("review proceeded without isolation")
 
     def test_acp_receives_only_its_own_credentials_and_connection_settings(self):
         env = review_environment({
@@ -76,6 +77,26 @@ class ReviewTests(unittest.TestCase):
                 self.assertNotIn("sensitive-error-canary", result.stderr)
                 self.assertNotIn("home#key", result.stderr)
 
+    @unittest.skipUnless(shutil.which("bwrap"), "requires Linux descriptor mounts")
+    def test_mount_keeps_the_selected_ordinary_file_across_an_editor_rename(self):
+        runtime = Path(os.environ.get("TEAM_TEST_RUNTIME", Path(__file__).resolve().parents[1] / "runtime.json"))
+        command = json.loads(runtime.read_text())["deepseek"]
+        with TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX) as sock:
+            root = Path(directory).resolve()
+            project = root / "project"
+            project.mkdir()
+            document = project / "notes"
+            document.write_text("first revision")
+            endpoint = root / "broker.sock"
+            sock.bind(str(endpoint))
+            env = review_environment({"HOME": str(root), "PATH": "/usr/bin:/bin"})
+            with review_namespace(project, root / "state", command, endpoint, env) as (args, fds):
+                document.rename(root / "previous-notes")
+                document.write_text("second revision")
+                observed = subprocess.check_output([*args, "/bin/cat", "/workspace/notes"],
+                                                   pass_fds=fds, env=env, text=True, timeout=10)
+            self.assertEqual(observed, "first revision")
+
     @unittest.skipUnless(shutil.which("bwrap"), "requires the WSL/Linux review sandbox")
     def test_private_inputs_stay_hidden_when_home_or_their_link_targets_are_in_another_mount(self):
         runtime = Path(os.environ.get("TEAM_TEST_RUNTIME", Path(__file__).resolve().parents[1] / "runtime.json"))
@@ -93,13 +114,13 @@ class ReviewTests(unittest.TestCase):
             endpoint = root / "broker.sock"
             sock.bind(str(endpoint))
             env = review_environment({"HOME": str(home), "SSL_CERT_DIR": str(shared), "PATH": "/usr/bin:/bin"})
-            prefix = review_namespace(home, root / "state", command, endpoint, env)
             paths = [str(dsh / ".credentials.yaml"), str(dsh / ".env"), "/workspace/.dsh/.credentials.yaml",
                      "/workspace/.env", str(shared / "values")]
             code = ("const f=require('node:fs'); for (const p of process.argv.slice(1)) { "
                     "try { if (f.readFileSync(p,'utf8').length) process.exit(2); } "
                     "catch(e) { if (!['ENOENT','EACCES','EPERM'].includes(e.code)) throw e; } }")
-            subprocess.run([*prefix, command[0], "-e", code, *paths], env=env, check=True, timeout=10)
+            with review_namespace(home, root / "state", command, endpoint, env) as (prefix, fds):
+                subprocess.run([*prefix, command[0], "-e", code, *paths], pass_fds=fds, env=env, check=True, timeout=10)
 
     @unittest.skipUnless(shutil.which("bwrap"), "requires the WSL/Linux review sandbox")
     def test_review_process_and_shell_cannot_create_edit_or_remove_project_files(self):
@@ -118,8 +139,6 @@ class ReviewTests(unittest.TestCase):
             endpoint = root / "broker.sock"
             sock.bind(str(endpoint))
             env = review_environment({"HOME": str(root), "DSH_HOME": str(root / "profile"), "PATH": "/usr/bin:/bin"})
-            prefix = review_namespace(project, state, command, endpoint, env)
-            (project / ".env").write_text("created after review preparation")
             code = """
                 const fs = require('node:fs');
                 const cp = require('node:child_process');
@@ -135,6 +154,8 @@ class ReviewTests(unittest.TestCase):
                 if (fs.existsSync('.env')) process.exit(5);
                 fs.writeFileSync('/tmp/private-scratch', 'ok');
             """
-            subprocess.run([*prefix, command[0], "-e", code], env=env, check=True, timeout=12)
+            with review_namespace(project, state, command, endpoint, env) as (prefix, fds):
+                (project / ".env").write_text("created after review preparation")
+                subprocess.run([*prefix, command[0], "-e", code], pass_fds=fds, env=env, check=True, timeout=12)
             self.assertEqual(file.read_text(), "original")
             self.assertEqual(sorted(p.name for p in project.iterdir()), [".env", ".state", "link", "source"])

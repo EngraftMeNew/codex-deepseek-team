@@ -4,12 +4,13 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from contextlib import ExitStack, suppress
 from tempfile import mkdtemp
 
 from board import JOB_TIMEOUT
-from review import PROJECT, SOCKET, deputy_connection, review_namespace
+from review import PROJECT, SOCKET, deputy_connection
 
 
 COMMON_ENV = ("HOME", "USER", "LOGNAME", "SHELL", "PATH", "TERM", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR")
@@ -42,15 +43,23 @@ def review_environment(environment):
 
 
 def stop_process_group(process):
-    if process.poll() is None:
-        with suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGTERM)
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        process.wait()
+        return
+    deadline = time.monotonic() + 1
+    while time.monotonic() < deadline:
+        process.poll()  # Reap the leader even while other group members are exiting.
         try:
-            process.wait(timeout=1)
-        except subprocess.TimeoutExpired:
-            with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.025)
+    else:
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+    process.wait()
 
 
 def checked_command(args, check, timeout):
@@ -266,6 +275,10 @@ async def deputy(board, job, config, job_dir, deputy_mcp_args):
         "to the originating Codex conversation for review and integration.\n\n"
         f"User goal: {job['goal']}\n\nReview brief: {job['prompt']}"
     )
+    if (Path(job["workspace"]) / ".git").is_file():
+        prompt += ("\n\nGit metadata is outside this checkout. Use the scoped diff supplied in the brief. "
+                   "If a comparison is necessary and evidence is missing, ask a read-only worker for the "
+                   "relevant diff, or report the missing evidence. Do not infer a clean checkout.")
     client = DeputyClient()
     env = review_environment(os.environ)
     broker_env = paid_worker_environment(os.environ)
@@ -273,10 +286,16 @@ async def deputy(board, job, config, job_dir, deputy_mcp_args):
 
     async def review(endpoint):
         node, entry = config["deepseek"]
-        prefix = review_namespace(Path(job["workspace"]), board.state, (node, entry), endpoint, env)
         helper = str(Path(__file__).with_name("review-auth.mjs"))
-        command = [node, helper, entry, job["workspace"], *prefix, node, entry, "--profile", "acp"]
-        async with acp.spawn_agent_process(client, *command, cwd="/", env=env) as (agent, _):
+        launcher = str(Path(__file__).with_name("review.py"))
+        codex_home = os.environ.get("CODEX_HOME") or str(Path.home() / ".codex")
+        command = [node, helper, entry, job["workspace"], sys.executable, "-I", launcher, job["workspace"],
+                   str(board.state), str(endpoint), node, entry, codex_home]
+        # Only the trusted launch stages can append their setup diagnostics.
+        # The ACP adapter's unfiltered stderr may contain provider or project data.
+        launch_env = {**env, "WSL_TEAM_SETUP_LOG": str(job_dir / "runner.log")}
+        async with acp.spawn_agent_process(client, *command, cwd="/", env=launch_env,
+                                          transport_kwargs={"stderr": subprocess.DEVNULL}) as (agent, _):
             await agent.initialize(protocol_version=1)
             session = await agent.new_session(cwd=PROJECT, mcp_servers=[attachment])
             response = await agent.prompt(session_id=session.session_id, prompt=[TextContentBlock(text=prompt)])

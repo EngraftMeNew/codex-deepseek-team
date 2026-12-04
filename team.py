@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager, suppress
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import time
@@ -96,7 +97,12 @@ def serve_mcp(board, workspace, role, fixed_run):
             while True:
                 await asyncio.sleep(LEASE_SECONDS / 4)
                 if active:
-                    active = board.renew_owner()
+                    try:
+                        active = board.renew_owner()
+                    except sqlite3.OperationalError:
+                        # The transaction did not renew anything. The next tick still
+                        # checks the original deadline, including on the next grant.
+                        print("Could not renew the collaboration lease; will check again.", file=sys.stderr, flush=True)
 
         beat = asyncio.create_task(heartbeat()) if role == "lead" else None
         try:
@@ -122,10 +128,16 @@ def serve_mcp(board, workspace, role, fixed_run):
             raise ValueError("Specify the run ID returned by start_deputy.")
         return run_id
 
+    def review_brief(text, git_diff):
+        if git_diff:
+            return f"{text}\n\nGit diff selected by the originating Codex session:\n{git_diff}"
+        return text
+
     if role == "lead":
         @server.tool(title="启用外部协作")
-        async def start_deputy(ctx: Context, goal: str, brief: str = "") -> dict:
-            """Request consent when independent review is warranted or requested. Explain what it should check."""
+        async def start_deputy(ctx: Context, goal: str, brief: str = "", git_diff: str = "") -> dict:
+            """Request consent for independent review. For a diff-based review in a Git linked worktree,
+            pass the relevant staged or unstaged diff in git_diff after checking it for sensitive content."""
             nonlocal active, approval_request
             goal = required_text(goal, "goal")
             brief = brief.strip()
@@ -145,10 +157,11 @@ def serve_mcp(board, workspace, role, fixed_run):
                 "required": ["choice"],
             }
             question = f"独立复核的问题 {brief[:800]}\n" if brief else ""
+            attachment = "将向复核进程提供主会话选取的 Git 差异。\n" if git_diff else ""
             prompt = (
                 "本次任务是否启用 DeepSeek 和外部 Codex 执行代理？\n\n"
                 f"工作目录 {workspace}\n"
-                f"任务 {goal[:600]}\n{question}\n"
+                f"任务 {goal[:600]}\n{question}{attachment}\n"
                 "DeepSeek 将只读查看项目，并使用自己的 API 额度。确认后，本次任务可按需追加复核和执行代理。"
                 "需要修改的执行任务使用独立工作区。"
             )
@@ -162,7 +175,7 @@ def serve_mcp(board, workspace, role, fixed_run):
             if (answer.action != "accept" or (answer.content or {}).get("choice") != enable
                     or metadata.get("approvals_reviewer") == "auto_review"):
                 return {"enabled": False, "status": "approval_not_granted"}
-            run = board.create_approved_run(workspace, goal, brief)
+            run = board.create_approved_run(workspace, goal, review_brief(brief, git_diff))
             try:
                 start_job(board, run["deputy_id"], "deputy")
             except Exception:
@@ -172,10 +185,11 @@ def serve_mcp(board, workspace, role, fixed_run):
             return {"enabled": True, "run_id": run["id"], "deputy_id": run["deputy_id"]}
 
         @server.tool()
-        def start_deepseek_review(run_id: str, title: str, task: str) -> dict:
-            """Start another DeepSeek review within an already approved collaboration."""
+        def start_deepseek_review(run_id: str, title: str, task: str, git_diff: str = "") -> dict:
+            """Start another approved review. For linked worktrees, supply the scoped Git diff when relevant."""
             run_id = scoped_run(run_id)
-            job = board.submit_review(run_id, workspace, title, task)
+            task = required_text(task, "task")
+            job = board.submit_review(run_id, workspace, title, review_brief(task, git_diff))
             if job["needs_launch"]:
                 start_job(board, job["id"], "deputy")
             return {"run_id": run_id, "job_id": job["id"], "created": job["created"]}

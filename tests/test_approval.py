@@ -1,4 +1,6 @@
+import asyncio
 import json
+import sqlite3
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -17,12 +19,27 @@ from board import Board
 import team
 
 
-def run_harness(state, workspace, fail_launch=False):
+def run_harness(state, workspace, mode=""):
+    if mode == "renewal-error":
+        team.LEASE_SECONDS = 0.2  # shorten only the heartbeat interval
+        renew = Board.renew_owner
+
+        def flaky(board):
+            if not (state / "transient").exists():
+                (state / "transient").touch()
+                raise sqlite3.OperationalError("temporary fixture database error")
+            renewed = renew(board)
+            if renewed:
+                (state / "renewed").touch()
+            return renewed
+
+        Board.renew_owner = flaky
+
     def record_launch(board, job_id, kind):
         with (state / "launches.txt").open("a", encoding="utf-8") as output:
             output.write(f"{job_id}\n")
 
-    if fail_launch:
+    if mode == "fail-launch":
         with patch("team.subprocess.Popen", side_effect=OSError("fixture launch failure")):
             team.serve_mcp(Board(state), workspace, "lead", None)
     else:
@@ -134,6 +151,35 @@ class ApprovalTests(unittest.IsolatedAsyncioTestCase):
             denied = await client.call_tool("start_worker", {"run_id": payload["run_id"], "title": "x", "task": "x"})
             self.assertTrue(denied.isError)
 
+    async def test_the_same_connection_renews_after_a_transient_database_error(self):
+        options = StdioServerParameters(command=sys.executable,
+            args=[str(Path(__file__).resolve()), "--harness", str(self.state), str(self.workspace), "renewal-error"])
+
+        async def approve(_context, _params):
+            return ElicitResult(action="accept", content={"choice": "启用外部协作"})
+
+        async def wait_for_file(name):
+            async with asyncio.timeout(3):
+                while not (self.state / name).exists():
+                    await asyncio.sleep(0.02)
+
+        async with stdio_client(options) as streams, ClientSession(*streams, elicitation_callback=approve) as client:
+            await client.initialize()
+            first = await client.call_tool("start_deputy", {"goal": "first"})
+            self.assertFalse(first.isError, first.content)
+            rid = (first.structuredContent or json.loads(first.content[0].text))["run_id"]
+            await wait_for_file("transient")
+            await wait_for_file("renewed")
+            with Board(self.state).connect() as db:
+                db.execute("UPDATE run_approvals SET lease_until=0 WHERE run_id=?", (rid,))
+            denied = await client.call_tool("start_worker", {"run_id": rid, "title": "late", "task": "late"})
+            self.assertTrue(denied.isError)
+            (self.state / "renewed").unlink()
+            second = await client.call_tool("start_deputy", {"goal": "second"})
+            self.assertFalse(second.isError, second.content)
+            self.assertNotEqual((second.structuredContent or json.loads(second.content[0].text))["run_id"], rid)
+            await wait_for_file("renewed")
+
     async def test_retry_tool_starts_a_distinct_attempt_once_for_the_same_failed_id(self):
         options = StdioServerParameters(command=sys.executable,
                 args=[str(Path(__file__).resolve()), "--harness", str(self.state), str(self.workspace)])
@@ -171,4 +217,4 @@ class ApprovalTests(unittest.IsolatedAsyncioTestCase):
 
 
 if __name__ == "__main__" and sys.argv[1:2] == ["--harness"]:
-    run_harness(Path(sys.argv[2]).resolve(), Path(sys.argv[3]).resolve(), "fail-launch" in sys.argv[4:])
+    run_harness(Path(sys.argv[2]).resolve(), Path(sys.argv[3]).resolve(), next(iter(sys.argv[4:]), ""))

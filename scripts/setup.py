@@ -29,8 +29,8 @@ def codex_home():
     return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
 
 
-def capture(args, timeout=15):
-    return subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
+def capture(args, timeout=15, *, pass_fds=()):
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False, pass_fds=pass_fds)
 
 
 def runtime_paths():
@@ -57,9 +57,17 @@ def preflight():
     if not all(flag in nc.stderr + nc.stdout for flag in ("-N", "-U")):
         raise ValueError("需要支持 -N 和 -U 的 netcat-openbsd。")
     bwrap = shutil.which("bwrap", path=os.defpath)
-    if not bwrap or capture([bwrap, "--unshare-all", "--share-net", "--die-with-parent", "--cap-drop", "ALL",
-                             "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--", "/bin/true"]).returncode:
-        raise ValueError("当前 Linux 用户无法运行 bubblewrap，请检查发行版对用户命名空间的支持。")
+    if not bwrap:
+        raise ValueError("请安装 bubblewrap。")
+    root_fd = os.open("/", os.O_PATH | os.O_DIRECTORY)
+    try:
+        probe = capture([bwrap, "--unshare-all", "--share-net", "--die-with-parent", "--cap-drop", "ALL",
+                         "--ro-bind-fd", str(root_fd), "/", "--proc", "/proc", "--dev", "/dev", "--", "/bin/true"],
+                        pass_fds=(root_fd,))
+    finally:
+        os.close(root_fd)
+    if probe.returncode:
+        raise ValueError("当前用户无法使用 bubblewrap 的 --ro-bind-fd，请检查软件版本和用户命名空间支持。")
     flags = capture([paths["codex"], "exec", "--help"])
     if flags.returncode or any(f not in flags.stdout for f in ("--ignore-user-config", "--ephemeral", "--output-last-message")):
         raise ValueError("Codex CLI 缺少需要的 exec 选项，请使用 README 中的已验证版本。")

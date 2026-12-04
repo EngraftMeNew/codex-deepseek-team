@@ -340,6 +340,34 @@ os.execv({rsync!r}, [{rsync!r}, '--inplace', '--bwlimit=128', *sys.argv[1:]])
             self.assertFalse(Path(location).parent.exists())
             self.assertFalse(Path(f"/proc/{pid}").exists())
 
+    @unittest.skipUnless(Path("/proc/self/stat").exists(), "requires Linux process groups")
+    def test_cleanup_stops_the_group_after_its_leader_has_exited(self):
+        import sys
+        with (self.root / "child-ready").open("w+") as ready:
+            child = ("import os,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                     "print(os.getpid(), flush=True); time.sleep(20)")
+            parent = "import subprocess,sys; subprocess.Popen([sys.executable, '-c', sys.argv[1]])"
+            leader = subprocess.Popen([sys.executable, "-c", parent, child], stdout=ready, start_new_session=True)
+            try:
+                leader.wait(timeout=5)
+                end = time.monotonic() + 3
+                while not (pid := (self.root / "child-ready").read_text().strip()):
+                    self.assertLess(time.monotonic(), end)
+                    time.sleep(0.02)
+                runners.stop_process_group(leader)
+                state = Path(f"/proc/{pid}/stat")
+                end = time.monotonic() + 1
+                while state.exists():
+                    if state.read_text().split(") ")[-1].startswith("Z"):
+                        break
+                    self.assertLess(time.monotonic(), end, "a worker descendant is still running")
+                    time.sleep(0.02)
+            finally:
+                try:
+                    os.killpg(leader.pid, 9)
+                except ProcessLookupError:
+                    pass
+
     def test_revoke_during_login_never_starts_preparation_or_exec(self):
         jid = self.submit("lead", "cancel during login", writable=True)["id"]
         job = self.board.claim(jid)

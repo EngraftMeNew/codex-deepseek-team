@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import threading
@@ -80,15 +81,55 @@ def scripted_provider(dsh_home):
 
 @unittest.skipUnless(shutil.which("bwrap") and ClientSession, "requires the WSL team runtime")
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_missing_credential_has_a_safe_diagnostic_in_its_own_runner_log(self):
+        from board import Board
+        runtime = Path(os.environ.get("TEAM_TEST_RUNTIME", Path(__file__).resolve().parents[1] / "runtime.json"))
+        config = {"codex": "/bin/false", "deepseek": json.loads(runtime.read_text())["deepseek"]}
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            project = root / "project"
+            project.mkdir()
+            (project / ".env").write_text("UNRELATED_SETTING=fixture-must-stay-private\n")
+            for name in ("team.py", "runners.py", "board.py", "review.py", "review-auth.mjs"):
+                shutil.copyfile(Path(__file__).resolve().parents[1] / name, root / name)
+            (root / "runtime.json").write_text(json.dumps(config))
+            board = Board(root / "state")
+            job = board.create_approved_run(project, "diagnostic fixture", "")["deputy_id"]
+            job_dir = board.state / "jobs" / job
+            env = {"HOME": str(root), "PATH": "/usr/bin:/bin", "DSH_HOME": str(root / "profile"),
+                   "DEEPSEEK_BASE_URL": "http://127.0.0.1:1", "DSH_TELEMETRY_DISABLED": "1"}
+            launch = ("from pathlib import Path; import sys; from team import Board, start_job; "
+                      "start_job(Board(Path(sys.argv[1])), sys.argv[2], 'deputy')")
+            subprocess.run([sys.executable, "-c", launch, str(board.state), job], cwd=root, env=env,
+                           check=True, timeout=5)
+            async with asyncio.timeout(12):
+                while True:
+                    with board.connect() as db:
+                        status = db.execute("SELECT status FROM jobs WHERE id=?", (job,)).fetchone()[0]
+                    if status == "failed":
+                        break
+                    await asyncio.sleep(0.05)
+            log = (job_dir / "runner.log").read_text()
+            self.assertIn("DEEPSEEK_API_KEY is missing", log)
+            self.assertNotIn("fixture-must-stay-private", log)
+
     async def test_dsh_tools_use_read_only_files_and_both_dispatchers_start_clean_workers(self):
         runtime = Path(os.environ.get("TEAM_TEST_RUNTIME", Path(__file__).resolve().parents[1] / "runtime.json"))
         deepseek = json.loads(runtime.read_text())["deepseek"]
         with TemporaryDirectory() as directory, scripted_provider(Path(directory) / "dsh-home") as (url, requests):
             root = Path(directory).resolve()
             project = root / "project"
-            project.mkdir()
+            main = root / "main"
+            subprocess.run(["git", "init", "-q", str(main)], check=True)
+            (main / "source").write_text("committed source")
+            subprocess.run(["git", "-C", str(main), "add", "source"], check=True)
+            subprocess.run(["git", "-C", str(main), "-c", "user.name=Fixture", "-c", "user.email=fixture@test.invalid",
+                            "commit", "-qm", "initial"], check=True)
+            subprocess.run(["git", "-C", str(main), "worktree", "add", "-q", "--detach", str(project)], check=True)
             source = project / "source"
             source.write_text("fixture-source-evidence")
+            patch_text = subprocess.check_output(
+                ["git", "-C", str(project), "diff", "--no-ext-diff", "--no-textconv", "--", "source"], text=True)
             dsh = root / "dsh-home"
             dsh.mkdir()
             canary = "unrelated-private-fixture-value"
@@ -129,7 +170,7 @@ else:
                     result = await client.call_tool(name, args)
                     self.assertFalse(result.isError, result.content)
                     return result.structuredContent or json.loads(result.content[0].text)
-                run = await call("start_deputy", goal="fixture", brief="Test file access and worker dispatch.")
+                run = await call("start_deputy", goal="fixture", brief="Test file access and worker dispatch.", git_diff=patch_text)
                 rid = run["run_id"]
                 await call("start_worker", run_id=rid, title="direct", task="Check direct dispatch.")
                 async with asyncio.timeout(35):
@@ -149,6 +190,9 @@ else:
             self.assertFalse(any(canary in json.dumps(req) for req in requests),
                              "An unrelated synthetic credential reached the model.")
             self.assertFalse(any(canary in p.read_text() for p in state.glob("jobs/*/*.log")))
+            prompts = [b.get("text", "") for m in requests[0]["messages"] if isinstance(m["content"], list)
+                       for b in m["content"] if b.get("type") == "text"]
+            self.assertTrue(any(patch_text.rstrip() in prompt for prompt in prompts))
             last_messages = requests[-1]["messages"]
             results = {b["tool_use_id"]: b for msg in last_messages if isinstance(msg["content"], list)
                        for b in msg["content"] if b.get("type") == "tool_result"}
