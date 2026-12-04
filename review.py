@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
+import errno
 import os
 from pathlib import Path
 import shutil
@@ -40,29 +41,43 @@ def pinned_path(fd):
 @contextmanager
 def review_namespace(workspace, state, deepseek, endpoint, env, codex_home=None):
     with MountSources() as sources:
-        command = build_namespace(workspace, state, deepseek, endpoint, env, codex_home, sources)
-        yield command, tuple(sources.bind_fds)
+        command, validate = build_namespace(workspace, state, deepseek, endpoint, env, codex_home, sources)
+        validate()
+        try:
+            yield command, tuple(sources.bind_fds)
+        except NamespaceStartFailed:
+            validate()
+            raise
 
 
 class ProjectChanged(RuntimeError):
     """A project entry moved before its read-only view was ready."""
 
 
+class NamespaceStartFailed(RuntimeError):
+    """The review payload never reached its ready marker."""
+
+
 def project_link(text, workspace):
     target = Path(text)
-    if not target.is_relative_to(workspace) or not Path(os.path.normpath(text)).is_relative_to(workspace):
+    if not target.is_absolute():
         return text
     try:
+        # Preserve the route *inside* the project, including masked entries.
+        # Only substitute an absolute prefix that names the project root.
+        prefix = workspace if target.is_relative_to(workspace) else next(
+            (p for p in (*reversed(target.parents), target) if p.resolve(strict=True) == workspace), None)
+        if prefix is None or not Path(os.path.normpath(text)).is_relative_to(prefix):
+            return text
         if not target.resolve().is_relative_to(workspace):
             return text
     except (OSError, RuntimeError):  # A missing route or symlink cycle cannot be certified.
         return text
     # Keep intermediate symlinks and exclusions in the guest path traversal.
-    return str(Path(PROJECT) / target.relative_to(workspace))
+    return str(Path(PROJECT) / target.relative_to(prefix))
 
 
-def absolute_link_parents(root_fd, workspace, hidden):
-    # Used only if the original project path overlaps another guest mount.
+def absolute_link_parents(root_fd, workspace, hidden, canonical_visible):
     # Locate the directories that need reconstructed links; keep all other
     # directories as live read-only binds. Never follow project symlinks.
     parents = set()
@@ -86,12 +101,18 @@ def absolute_link_parents(root_fd, workspace, hidden):
                         continue
                     if entry.is_symlink():
                         link = os.readlink(entry.name, dir_fd=fd)
+                        if canonical_visible and Path(link).is_relative_to(workspace):
+                            continue
                         if project_link(link, workspace) != link:
                             parents.add(directory)
                     elif entry.is_dir(follow_symlinks=False):
                         visit(fd, entry.name, child, ancestors | {identity})
                         if child in parents:
                             parents.add(directory)
+        except OSError as error:
+            if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EINVAL):
+                raise ProjectChanged("A project entry changed during link scanning.") from error
+            raise
         finally:
             os.close(fd)
 
@@ -119,7 +140,7 @@ def build_namespace(workspace, state, deepseek, endpoint, env, codex_home, sourc
         target = Path(source if target is None else target)
         if fd is None:
             fd = sources.pin(source)
-        bindings.append((fd, target))
+        bindings.append((fd, target, pinned_path(fd)))
         sources.bind(args, fd, target)
 
     read_only("/usr")
@@ -156,31 +177,32 @@ def build_namespace(workspace, state, deepseek, endpoint, env, codex_home, sourc
         if directory.is_relative_to(workspace):
             hidden.add(directory)
     inputs = (dsh / ".credentials.yaml", dsh / ".env", workspace / ".env")
-    credential_fds = []
+    credentials = []
     for path in inputs:
         # Reserve a dangling dotenv link's target too, so a later creation
         # cannot enter a live subdirectory mount.
-        hidden.add(path.resolve())
+        target = path.resolve()
+        hidden.add(target)
         try:
             fd = sources.pin(path)
         except FileNotFoundError:
+            credentials.append((path, target, None))
             continue
         info = os.fstat(fd)
+        if not info.st_nlink or pinned_path(fd) != target:
+            raise ProjectChanged("A credential input moved during preparation.")
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("Credential inputs must be regular files with a single hard link.")
-        credential_fds.append(fd)
-        hidden.add(pinned_path(fd))
+        credentials.append((path, target, fd))
 
     project_fd = sources.pin(workspace, os.O_DIRECTORY | os.O_NOFOLLOW)
     if pinned_path(project_fd) != workspace:
         raise ProjectChanged("The project directory moved during review preparation.")
-    guest_paths = [Path(PROJECT), dsh, *(target for _, target in bindings)]
+    guest_paths = [Path(PROJECT), dsh, *(target for _, target, _ in bindings)]
     alias = workspace != Path("/tmp") and all(
         not (workspace.is_relative_to(path) or path.is_relative_to(workspace)) for path in guest_paths
     )
-    split = set()
-    if not alias and workspace != Path(PROJECT):
-        split = absolute_link_parents(project_fd, workspace, hidden)
+    split = absolute_link_parents(project_fd, workspace, hidden, alias or workspace == Path(PROJECT))
 
     def project_entries(directory, parent_fd):
         # Resolve each name against its already-open directory. For a symlink,
@@ -223,16 +245,17 @@ def build_namespace(workspace, state, deepseek, endpoint, env, codex_home, sourc
     # A user's DSH home, a dotenv symlink target, or a CA directory can be inside
     # another read-only bind. Cover every visible route to each known input.
     covers = set()
-    for credential in credential_fds:
-        target = pinned_path(credential)
-        for fd, mount in bindings:
-            source = pinned_path(fd)
-            if os.path.samestat(os.fstat(credential), os.fstat(fd)):
+    cover_routes = []
+    for _, target, credential in credentials:
+        for fd, mount, source in bindings:
+            if credential is not None and os.path.samestat(os.fstat(credential), os.fstat(fd)):
                 raise ValueError("A mounted runtime or profile input aliases a credential file.")
             if target.is_relative_to(source):
-                visible = mount / target.relative_to(source)
+                relative = target.relative_to(source)
+                visible = mount / relative
                 if not (dsh.is_relative_to(mount) and visible.is_relative_to(dsh)):
                     covers.add(visible)
+                    cover_routes.append((fd, relative, credential))
     for visible in sorted(covers):
         sources.bind(args, sources.pin("/dev/null"), visible)
     if alias:
@@ -241,7 +264,28 @@ def build_namespace(workspace, state, deepseek, endpoint, env, codex_home, sourc
         args.extend(["--symlink", PROJECT, str(workspace)])
     sources.bind(args, sources.pin(endpoint), SOCKET)
     args.extend(["--chdir", PROJECT, "--remount-ro", "/", "--"])
-    return args
+
+    def check_identity(path, expected_fd, parent_fd=None):
+        try:
+            current = os.stat(path, dir_fd=parent_fd)
+        except (FileNotFoundError, NotADirectoryError):
+            if expected_fd is None:
+                return
+        else:
+            if (expected_fd is not None and current.st_nlink == 1
+                    and os.path.samestat(current, os.fstat(expected_fd))):
+                return
+        raise ProjectChanged("A credential path changed before review startup.")
+
+    def validate_credentials():
+        for path, target, fd in credentials:
+            if path.resolve() != target:
+                raise ProjectChanged("A credential input changed its target.")
+            check_identity(path, fd)
+        for parent_fd, relative, fd in cover_routes:
+            check_identity(relative, fd, parent_fd)
+
+    return args, validate_credentials
 
 
 @asynccontextmanager
@@ -305,7 +349,7 @@ def run_review(workspace, state, deepseek, endpoint, env, codex_home, payload, *
                     return result.returncode if result.returncode >= 0 else 128 - result.returncode
                 if lost_source():
                     raise ProjectChanged("A mount source was replaced before the review started.")
-                raise RuntimeError("The read-only namespace could not start.")
+                raise NamespaceStartFailed("The read-only namespace could not start.")
         except ProjectChanged:
             if attempt:
                 raise

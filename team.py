@@ -89,6 +89,7 @@ def serve_mcp(board, workspace, role, fixed_run):
     )
     active = False
     approval_request = 0
+    run_directories = {}
 
     @asynccontextmanager
     async def lifespan(_server):
@@ -133,10 +134,17 @@ def serve_mcp(board, workspace, role, fixed_run):
             return f"{text}\n\nGit diff selected by the originating Codex session:\n{git_diff}"
         return text
 
+    def run_directory(run_id):
+        # The deputy's MCP instance is already rooted in its approved run.
+        return run_directories.get(run_id, workspace)
+
     if role == "lead":
         @server.tool(title="启用外部协作")
-        async def start_deputy(ctx: Context, goal: str, brief: str = "", git_diff: str = "") -> dict:
-            """Request consent for independent review. For a diff-based review in a Git linked worktree,
+        async def start_deputy(ctx: Context, goal: str, brief: str = "", git_diff: str = "",
+                               project_dir: str = "") -> dict:
+            """Request consent for review of a project. Set project_dir to the project or Git root
+            inside the session workspace when starting from a parent directory such as home.
+            For a diff-based review in a Git linked worktree,
             pass the relevant staged or unstaged diff in git_diff after checking it for sensitive content."""
             nonlocal active, approval_request
             goal = required_text(goal, "goal")
@@ -146,6 +154,13 @@ def serve_mcp(board, workspace, role, fixed_run):
             if active:
                 board.disconnect_owner()
                 active = False
+            project = (workspace / Path(project_dir).expanduser()).resolve() if project_dir else workspace
+            if (not project.is_relative_to(workspace) or not project.is_dir()
+                    or Path.home().resolve().is_relative_to(project)
+                    or (project_dir and project_root(project) != project)):
+                return {"enabled": False, "status": "project_directory_required",
+                        "message": "Select a project directory within this session using project_dir. "
+                                   "For a Git project, select its repository root."}
             enable = "启用外部协作"
             schema = {
                 "type": "object",
@@ -160,7 +175,7 @@ def serve_mcp(board, workspace, role, fixed_run):
             attachment = "将向复核进程提供主会话选取的 Git 差异。\n" if git_diff else ""
             prompt = (
                 "本次任务是否启用 DeepSeek 和外部 Codex 执行代理？\n\n"
-                f"工作目录 {workspace}\n"
+                f"工作目录 {project}\n"
                 f"任务 {goal[:600]}\n{question}{attachment}\n"
                 "DeepSeek 将只读查看项目，并使用自己的 API 额度。确认后，本次任务可按需追加复核和执行代理。"
                 "需要修改的执行任务使用独立工作区。"
@@ -175,11 +190,12 @@ def serve_mcp(board, workspace, role, fixed_run):
             if (answer.action != "accept" or (answer.content or {}).get("choice") != enable
                     or metadata.get("approvals_reviewer") == "auto_review"):
                 return {"enabled": False, "status": "approval_not_granted"}
-            run = board.create_approved_run(workspace, goal, review_brief(brief, git_diff))
+            run = board.create_approved_run(project, goal, review_brief(brief, git_diff))
+            run_directories[run["id"]] = project
             try:
                 start_job(board, run["deputy_id"], "deputy")
             except Exception:
-                board.failed_start(run["id"], workspace, run["deputy_id"])
+                board.failed_start(run["id"], project, run["deputy_id"])
                 return {"enabled": False, "status": "launch_failed", "run_id": run["id"], "deputy_id": run["deputy_id"]}
             active = True
             return {"enabled": True, "run_id": run["id"], "deputy_id": run["deputy_id"]}
@@ -189,7 +205,7 @@ def serve_mcp(board, workspace, role, fixed_run):
             """Start another approved review. For linked worktrees, supply the scoped Git diff when relevant."""
             run_id = scoped_run(run_id)
             task = required_text(task, "task")
-            job = board.submit_review(run_id, workspace, title, review_brief(task, git_diff))
+            job = board.submit_review(run_id, run_directory(run_id), title, review_brief(task, git_diff))
             if job["needs_launch"]:
                 start_job(board, job["id"], "deputy")
             return {"run_id": run_id, "job_id": job["id"], "created": job["created"]}
@@ -197,13 +213,14 @@ def serve_mcp(board, workspace, role, fixed_run):
         @server.tool()
         def close_collaboration(run_id: str, cancel_running: bool = False) -> dict:
             """Close a finished task, or revoke immediately and stop pending work with cancel_running."""
-            return {"run_id": run_id, "closed": board.close_run(scoped_run(run_id), workspace, cancel_running)}
+            run_id = scoped_run(run_id)
+            return {"run_id": run_id, "closed": board.close_run(run_id, run_directory(run_id), cancel_running)}
 
     @server.tool()
     def start_worker(title: str, task: str, writable: bool = False, run_id: str = "") -> dict:
         """Dispatch a Codex worker in an approved collaboration. Writable tasks get an isolated workspace."""
         run_id = scoped_run(run_id)
-        job = board.submit_worker(run_id, workspace, role, title, task, writable)
+        job = board.submit_worker(run_id, run_directory(run_id), role, title, task, writable)
         if job["needs_launch"]:
             start_job(board, job["id"], "worker")
         return {"run_id": run_id, "job_id": job["id"], "created": job["created"]}
@@ -212,7 +229,7 @@ def serve_mcp(board, workspace, role, fixed_run):
     def retry_job(job_id: str, run_id: str = "") -> dict:
         """Explicitly retry one failed attempt. Repeating the same parent ID returns its same child."""
         run_id = scoped_run(run_id)
-        job = board.retry_job(run_id, workspace, role, job_id)
+        job = board.retry_job(run_id, run_directory(run_id), role, job_id)
         if job["needs_launch"]:
             start_job(board, job["id"], job["kind"])
         return {"run_id": run_id, "job_id": job["id"], "retry_of": job_id, "created": job["created"]}
@@ -220,7 +237,8 @@ def serve_mcp(board, workspace, role, fixed_run):
     @server.tool()
     def team_status(run_id: str = "") -> dict:
         """Read this run's assignments, progress, worktree paths and finished reports."""
-        return board.snapshot(scoped_run(run_id), workspace)
+        run_id = scoped_run(run_id)
+        return board.snapshot(run_id, run_directory(run_id))
 
     @server.tool()
     async def wait_team_result(job_id: str = "", run_id: str = "", seconds: int = 20) -> dict:
@@ -230,7 +248,7 @@ def serve_mcp(board, workspace, role, fixed_run):
             raise ValueError("The deputy must name a worker job to wait for.")
         deadline = time.monotonic() + max(0, min(seconds, 30))
         while True:
-            status = board.snapshot(run_id, workspace)
+            status = board.snapshot(run_id, run_directory(run_id))
             if job_id:
                 jobs = [job for job in status["jobs"] if job["id"] == job_id]
                 if not jobs or (role == "deputy" and jobs[0]["kind"] != "worker"):

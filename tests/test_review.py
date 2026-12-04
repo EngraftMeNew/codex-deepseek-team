@@ -180,6 +180,10 @@ class ReviewTests(unittest.TestCase):
             nested.mkdir(parents=True)
             doc = project / "notes"
             doc.write_text("text")
+            project_alias = root / "project-alias"
+            project_alias.symlink_to(project, target_is_directory=True)
+            (project / "alternate").symlink_to(project_alias / "notes")
+            (nested / "alternate").symlink_to(project_alias / "notes")
             (project / "alias").symlink_to(doc)
             (nested / "alias").symlink_to(doc)
             endpoint = root / "broker.sock"
@@ -196,10 +200,75 @@ class ReviewTests(unittest.TestCase):
                     env = review_environment({"HOME": str(root), "DSH_HOME": str(profile), "PATH": "/usr/bin:/bin"})
                     with review_namespace(project, root / "state", command, endpoint, env) as (args, fds):
                         cmd = ('test ! -e /workspace/src/settings && test ! -e /workspace/src/outside && '
-                               'cat /workspace/alias /workspace/src/alias')
+                               'cat /workspace/alias /workspace/src/alias /workspace/alternate /workspace/src/alternate')
                         observed = subprocess.check_output([*args, "/bin/sh", "-c", cmd], pass_fds=fds,
                                                            env=env, text=True, timeout=10)
-                    self.assertEqual(observed, "texttext")
+                    self.assertEqual(observed, "texttexttexttext")
+
+    @unittest.skipUnless(shutil.which("bwrap"), "requires Linux review mounts")
+    def test_rotation_rebuilds_the_credential_plan_before_payload_start(self):
+        import review
+        runtime = Path(os.environ.get("TEAM_TEST_RUNTIME", Path(__file__).resolve().parents[1] / "runtime.json"))
+        command = json.loads(runtime.read_text())["deepseek"]
+        with TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX) as sock:
+            root = Path(directory)
+            project, shared = root / "project", root / "ca"
+            project.mkdir()
+            shared.mkdir()
+            config = shared / "settings"
+            config.write_text("COLOR=blue\n")
+            (project / ".env").symlink_to(config)
+            endpoint = root / "broker.sock"
+            sock.bind(str(endpoint))
+            env = review_environment({"HOME": str(root), "SSL_CERT_DIR": str(shared)})
+            for moment in ("upon_pin", "before_launch"):
+                with self.subTest(moment=moment):
+                    attempts = []
+                    def rotate():
+                        replacement = root / "new-settings"
+                        replacement.write_text("COLOR=green\n")
+                        os.replace(replacement, config)
+                    pin, build = review.MountSources.pin, review.build_namespace
+                    def pin_input(sources, path, *args, **kwargs):
+                        fd = pin(sources, path, *args, **kwargs)
+                        if moment == "upon_pin" and path == project / ".env" and len(attempts) == 1:
+                            rotate()
+                        return fd
+                    def prepare(*args):
+                        attempts.append(None)
+                        plan = build(*args)
+                        if moment == "before_launch" and len(attempts) == 1:
+                            rotate()
+                        return plan
+                    with patch.object(review.MountSources, "pin", pin_input), patch("review.build_namespace", prepare):
+                        status = review.run_review(project, root / "state", command, endpoint, env, None,
+                                                   ["/usr/bin/test", "!", "-s", str(config)])
+                    self.assertEqual((status, len(attempts)), (0, 2))
+
+    @unittest.skipUnless(shutil.which("bwrap"), "requires Linux review mounts")
+    def test_nested_link_removed_during_scan_retries_preparation(self):
+        import review
+        runtime = Path(os.environ.get("TEAM_TEST_RUNTIME", Path(__file__).resolve().parents[1] / "runtime.json"))
+        command = json.loads(runtime.read_text())["deepseek"]
+        with TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX) as sock:
+            root = Path(directory)
+            project = root / "project"
+            nested = project / "src"
+            nested.mkdir(parents=True)
+            link = nested / "temporary-link"
+            link.symlink_to(project)
+            endpoint = root / "broker.sock"
+            sock.bind(str(endpoint))
+            env = review_environment({"HOME": str(root), "DSH_HOME": str(project / "profile")})
+            readlink = os.readlink
+            def change_before_read(path, *args, **kwargs):
+                if path == link.name and link.is_symlink():
+                    link.unlink()
+                return readlink(path, *args, **kwargs)
+            with patch("review.os.readlink", change_before_read), patch("review.build_namespace",
+                    wraps=review.build_namespace) as build:
+                status = review.run_review(project, root / "state", command, endpoint, env, None, ["/bin/true"])
+            self.assertEqual((status, build.call_count), (0, 2))
 
     @unittest.skipUnless(shutil.which("bwrap"), "requires the WSL/Linux review sandbox")
     def test_private_inputs_stay_hidden_when_home_or_their_link_targets_are_in_another_mount(self):

@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 from contextlib import ExitStack, suppress
-from tempfile import TemporaryFile, mkdtemp
+from tempfile import TemporaryDirectory, TemporaryFile, mkdtemp
 
 from board import JOB_TIMEOUT
 from review import MountSources, PROJECT, SOCKET, deputy_connection
@@ -63,11 +63,12 @@ def stop_process_group(process):
     process.wait()
 
 
-def checked_command(args, check, timeout, *, env=None, pass_fds=()):
+def checked_command(args, check, timeout, *, env=None, pass_fds=(),
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE):
     """Interrupt expensive preparation even in the middle of a single large file."""
     check()
     end = time.monotonic() + timeout
-    with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    with subprocess.Popen(args, stdin=stdin, stdout=stdout, stderr=subprocess.PIPE,
                           env=paid_worker_environment(os.environ) if env is None else env,
                           pass_fds=pass_fds, start_new_session=True) as process:
         try:
@@ -86,7 +87,7 @@ def checked_command(args, check, timeout, *, env=None, pass_fds=()):
         check()
         if process.returncode:
             raise subprocess.CalledProcessError(process.returncode, args, output, errors)
-        return (output + errors).decode(errors="replace")
+        return ((output or b"") + errors).decode(errors="replace")
 
 
 def preparation_git(workspace, *args):
@@ -95,7 +96,7 @@ def preparation_git(workspace, *args):
 
 
 def preparation_env():
-    return {**selected_environment(os.environ, ()), "PATH": os.defpath,
+    return {**selected_environment(os.environ, ("XDG_CONFIG_HOME",)), "PATH": os.defpath,
             "GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1",
             "GIT_TERMINAL_PROMPT": "0"}
 
@@ -123,6 +124,53 @@ def checkout_environment(worktree):
         env[f"GIT_CONFIG_KEY_{index}"] = os.fsdecode(key)
         env[f"GIT_CONFIG_VALUE_{index}"] = os.fsdecode(value) if separator else "true"
     return env
+
+
+def bind_checkout_attributes(worktree, sources, args):
+    # Only a user/system setting may select an arbitrary host file. A local
+    # repository override cannot grant a checkout filter access to that file.
+    configured = git_command(worktree, "config", "--null", "--show-scope", "--path", "--get",
+                             "core.attributesFile", check=False)
+    if configured.returncode not in (0, 1):
+        configured.check_returncode()
+    default = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "git/attributes"
+    path = default
+    if configured.returncode == 0:
+        scope, raw = configured.stdout.removesuffix(b"\0").split(b"\0", 1)
+        path = Path(os.fsdecode(raw))
+        if path == Path("/dev/null"):
+            path = None
+        elif not path.is_absolute() or (scope not in (b"global", b"system") and path != default):
+            raise ValueError("Unsupported core.attributesFile for isolated checkout. Use .gitattributes, "
+                             "info/attributes, or an absolute attributes file set in user Git configuration.")
+    for source, target in ((path, "/git/user-attributes"), (Path("/etc/gitattributes"), "/etc/gitattributes")):
+        if source is None:
+            continue
+        try:
+            fd = sources.pin(source)
+        except FileNotFoundError:
+            continue  # Git treats an absent attributes file as an empty rule set.
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("Expected a regular Git attributes file.")
+        sources.bind(args, fd, target)
+
+
+def checkout_objects(worktree, revision, common_fd, sources, check):
+    objects = sources.pin("objects", os.O_DIRECTORY | os.O_NOFOLLOW, parent=common_fd)
+    if not os.path.lexists(f"/proc/self/fd/{objects}/info/alternates"):
+        return objects
+    # Export the selected commit and its tree only. External object databases
+    # and their local paths never enter the filter namespace.
+    staging = Path(sources.enter_context(TemporaryDirectory(prefix="team-objects-")))
+    pack = staging / "pack"
+    pack.mkdir()
+    with TemporaryFile() as names:
+        checked_command(preparation_git(worktree, "rev-list", "--objects", "--no-object-names",
+                                        "--no-walk", revision), check, 30, env=preparation_env(), stdout=names)
+        names.seek(0)
+        checked_command(preparation_git(worktree, "pack-objects", str(pack / "pack")), check, 30,
+                        env=preparation_env(), stdin=names)
+    return sources.pin(staging, os.O_DIRECTORY | os.O_NOFOLLOW)
 
 
 def checkout_files(worktree, revision, check):
@@ -155,7 +203,7 @@ def checkout_files(worktree, revision, check):
             raise ValueError("Expected a linked Git worktree for checkout.")
         registrations = sources.pin("worktrees", directory, parent=common_fd)
         admin_fd = sources.pin(admin_path.name, directory, parent=registrations)
-        sources.bind(args, sources.pin("objects", directory, parent=common_fd), "/git/objects")
+        sources.bind(args, checkout_objects(worktree, revision, common_fd, sources, check), "/git/objects")
         index_fd = sources.pin("index", os.O_NOFOLLOW, parent=admin_fd)
         if not stat.S_ISREG(os.fstat(index_fd).st_mode):
             raise ValueError("Expected a regular worktree index.")
@@ -169,9 +217,11 @@ def checkout_files(worktree, revision, check):
             if not stat.S_ISREG(os.fstat(attrs).st_mode):
                 raise ValueError("Expected a regular Git attributes file.")
             sources.bind(args, attrs, "/git/info/attributes")
+        bind_checkout_attributes(worktree, sources, args)
         destination = sources.pin(worktree, os.O_DIRECTORY | os.O_NOFOLLOW)
         args.extend(["--bind-fd", str(destination), "/checkout", "--remount-ro", "/", "--chdir", "/checkout",
-                     "--", *preparation_git("/checkout", "checkout-index", "--all")])
+                     "--", *preparation_git("/checkout", "-c", "core.attributesFile=/git/user-attributes",
+                                            "checkout-index", "--all")])
         try:
             checked_command(args, check, 30, env=checkout_environment(worktree),
                             pass_fds=(*sources.bind_fds, destination, head.fileno(), config.fileno()))
@@ -179,14 +229,15 @@ def checkout_files(worktree, revision, check):
             raise RuntimeError("Isolated Git checkout failed. Check local Git objects and required offline filters.") from None
 
 
-def remove_worktree(workspace, path):
+def remove_worktree(workspace, path, ref, revision):
     result = git_command(workspace, "worktree", "remove", "--force", "--force", str(path), check=False)
     if result.returncode:
         registered = git_command(workspace, "worktree", "list", "--porcelain", "-z").stdout.split(b"\0")
-        if b"worktree " + os.fsencode(path) in registered:
-            raise RuntimeError(f"Unable to remove the cancelled worktree at {path}.")
+        if b"worktree " + os.fsencode(path) in registered or b"branch " + os.fsencode(ref) in registered:
+            raise RuntimeError(f"Unable to remove worktree at {path}. Retained {ref} for recovery.")
     if path.exists():
         shutil.rmtree(path)
+    git_command(workspace, "update-ref", "-d", ref, revision)
 
 
 def allocate_worktree(workspace, job_dir, job_id, revision, *, check=lambda: None, rollback=None):
@@ -199,8 +250,7 @@ def allocate_worktree(workspace, job_dir, job_id, revision, *, check=lambda: Non
     check()
     with ExitStack() as undo:
         git_command(workspace, "update-ref", ref, revision, "")
-        undo.callback(git_command, workspace, "update-ref", "-d", ref, revision)
-        undo.callback(remove_worktree, workspace, worktree)
+        undo.callback(remove_worktree, workspace, worktree, ref, revision)
         checked_command(preparation_git(workspace, "worktree", "add", "--no-checkout", str(worktree), branch),
                         check, 30, env=preparation_env())
         checked_command(preparation_git(worktree, "read-tree", "--reset", "-i", revision),

@@ -319,6 +319,58 @@ class TeamTests(unittest.TestCase):
         self.assertEqual(source.read_text(encoding="utf-8"), "original")
         self.assertFalse((self.workspace / ".git").exists())
 
+    def fixture_commit(self):
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(self.workspace), *args], text=True).strip()
+        git("init", "-q")
+        (self.workspace / "source.txt").write_bytes(b"first\nsecond\n")
+        git("add", "source.txt")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@test.invalid", "commit", "-qm", "base")
+        return git, git("rev-parse", "HEAD")
+
+    def test_user_attributes_match_native_checkout_and_local_overrides_fail_clearly(self):
+        with patch.dict(os.environ, HOME=str(self.root), XDG_CONFIG_HOME=str(self.root / "config")):
+            git, revision = self.fixture_commit()
+            rules = self.root / "custom rules"
+            rules.write_text("*.txt text eol=crlf\n")
+            git("config", "--global", "core.attributesFile", str(rules))
+            native = self.root / "native"
+            git("worktree", "add", "-q", "--detach", str(native), revision)
+            checkout = allocate_worktree(self.workspace, self.root / "jobs/attrs", "attrs", revision)
+            self.assertEqual((native / "source.txt").read_bytes(), b"first\r\nsecond\r\n")
+            self.assertEqual((checkout / "source.txt").read_bytes(), (native / "source.txt").read_bytes())
+            local_rules = self.root / "other rules"
+            local_rules.write_text("*.txt text eol=lf\n")
+            git("config", "--local", "core.attributesFile", str(local_rules))
+            with self.assertRaisesRegex(ValueError, "core.attributesFile"):
+                allocate_worktree(self.workspace, self.root / "jobs/local", "local", revision)
+            self.assertEqual(git("branch", "--list", "codex-team/local"), "")
+
+    def test_shared_object_store_supports_worker_checkout(self):
+        _git, revision = self.fixture_commit()
+        shared = self.root / "shared"
+        subprocess.run(["git", "clone", "-q", "--shared", str(self.workspace), str(shared)], check=True)
+        checkout = allocate_worktree(shared, self.root / "jobs/shared", "shared", revision)
+        self.assertEqual((checkout / "source.txt").read_bytes(), b"first\nsecond\n")
+        self.assertEqual(subprocess.check_output(["git", "-C", checkout, "rev-parse", "HEAD"],
+                                                 text=True).strip(), revision)
+
+    def test_failed_worktree_removal_preserves_registered_branch(self):
+        from contextlib import ExitStack
+        git, revision = self.fixture_commit()
+        rollback = ExitStack()
+        checkout = allocate_worktree(self.workspace, self.root / "jobs/retain", "retain", revision,
+                                     rollback=rollback)
+        original = runners.git_command
+        def fail_remove(repo, *args, **options):
+            if args[:2] == ("worktree", "remove"):
+                return subprocess.CompletedProcess(args, 1)
+            return original(repo, *args, **options)
+        with patch("runners.git_command", side_effect=fail_remove), self.assertRaisesRegex(RuntimeError, "worktree"):
+            rollback.close()
+        self.assertIn(str(checkout), git("worktree", "list", "--porcelain"))
+        self.assertEqual(git("rev-parse", "refs/heads/codex-team/retain"), revision)
+
     def test_nested_state_in_non_git_home_uses_an_external_copy_with_project_files(self):
         home = self.workspace
         state = home / "team" / ".state"

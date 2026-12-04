@@ -159,9 +159,11 @@ else:
                    "CODEX_HOME": str(root / "codex-home"), "DEEPSEEK_API_KEY": "lower-priority-export",
                    "DEEPSEEK_BASE_URL": url, "DSH_TELEMETRY_DISABLED": "1", "OTHER_SECRET": "fixture-only"}
             options = StdioServerParameters(command=sys.executable, env=env,
-                    args=[str(root / "team.py"), "--state", str(state), "mcp", str(project), "lead"])
+                    args=[str(root / "team.py"), "--state", str(state), "mcp", str(root), "lead"])
 
-            async def approve(_context, _params):
+            approvals = []
+            async def approve(_context, params):
+                approvals.append(params.message)
                 return ElicitResult(action="accept", content={"choice": "启用外部协作"})
 
             async with stdio_client(options) as streams, ClientSession(*streams, elicitation_callback=approve) as client:
@@ -170,8 +172,16 @@ else:
                     result = await client.call_tool(name, args)
                     self.assertFalse(result.isError, result.content)
                     return result.structuredContent or json.loads(result.content[0].text)
-                run = await call("start_deputy", goal="fixture", brief="Test file access and worker dispatch.", git_diff=patch_text)
+                broad = await call("start_deputy", goal="fixture")
+                self.assertEqual((broad["enabled"], broad["status"]), (False, "project_directory_required"))
+                outside = await call("start_deputy", goal="fixture", project_dir="..")
+                self.assertFalse(outside["enabled"])
+                self.assertEqual(approvals, [])
+                run = await call("start_deputy", goal="fixture", project_dir=project.name,
+                                 brief="Test file access and worker dispatch.", git_diff=patch_text)
                 rid = run["run_id"]
+                self.assertEqual(len(approvals), 1)
+                self.assertIn(f"工作目录 {project}\n", approvals[0])
                 await call("start_worker", run_id=rid, title="direct", task="Check direct dispatch.")
                 async with asyncio.timeout(35):
                     while True:
@@ -179,6 +189,7 @@ else:
                         if status["ready"]:
                             break
                 logs = [p.read_text()[-1500:] for p in state.glob("jobs/*/runner.log")]
+                self.assertEqual(status["run"]["workspace"], str(project))
                 self.assertTrue(all(j["status"] == "succeeded" for j in status["jobs"]), logs)
                 self.assertCountEqual([(j["kind"], j["actor"], j["result"]) for j in status["jobs"]], [
                     ("worker", "lead", "fixture-worker-returned"),
